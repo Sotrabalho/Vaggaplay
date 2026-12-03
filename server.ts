@@ -61,7 +61,7 @@ import {
   parseBackupZipBuffer,
 } from './src/server/backupEngine.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const UPLOADS_ROOT = path.resolve(process.cwd(), 'uploads');
 const UPLOAD_SUBDIRS = ['videos', 'subtitles', 'images'] as const;
 
