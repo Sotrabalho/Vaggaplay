@@ -1,1 +1,336 @@
-https://github.com/Sotrabalho/Vaggaplay/edit/main/src/App.tsx
+import React, { Suspense, lazy, useEffect, useState } from 'react';
+import {
+  Code2,
+  Film,
+  LayoutGrid,
+  Loader2,
+  Play,
+  Send,
+  Shield,
+  Sparkles,
+  Tv,
+} from 'lucide-react';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { RequestModal, RequestPrefill } from './components/RequestModal';
+import type { AdminTab } from './pages/AdminDashboard';
+import { CatalogPage, CatalogTypeFilter } from './pages/CatalogPage';
+import { MediaItem } from './types/vagaplay';
+
+const AdminDashboard = lazy(() =>
+  import('./pages/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
+const EmbedDocsPage = lazy(() =>
+  import('./pages/EmbedDocsPage').then((m) => ({ default: m.EmbedDocsPage }))
+);
+const EmbedViewPage = lazy(() =>
+  import('./pages/EmbedViewPage').then((m) => ({ default: m.EmbedViewPage }))
+);
+const WatchPage = lazy(() =>
+  import('./pages/WatchPage').then((m) => ({ default: m.WatchPage }))
+);
+
+const RouteFallback = () => (
+  <div className="flex min-h-[45vh] items-center justify-center">
+    <Loader2 className="h-7 w-7 animate-spin text-blue-500" />
+  </div>
+);
+
+type AppRoute =
+  | { view: 'catalog' }
+  | {
+      view: 'watch';
+      slug: string;
+      sourceId?: number | null;
+      episodeId?: number | null;
+    }
+  | { view: 'embed'; path: string }
+  | { view: 'embed-docs' }
+  | { view: 'admin'; tab?: AdminTab };
+
+function parseLocation(pathname: string, search = ''): AppRoute {
+  if (pathname.startsWith('/embed')) {
+    return { view: 'embed', path: pathname };
+  }
+  if (pathname.startsWith('/admin')) {
+    const params = new URLSearchParams(search);
+    const tab = params.get('tab') as AdminTab | null;
+    return { view: 'admin', tab: tab || undefined };
+  }
+  if (pathname.startsWith('/watch/')) {
+    const params = new URLSearchParams(search);
+    const sId = params.get('sourceId');
+    const eId = params.get('episodeId');
+    return {
+      view: 'watch',
+      slug: decodeURIComponent(pathname.replace('/watch/', '')),
+      sourceId: sId ? Number(sId) : null,
+      episodeId: eId ? Number(eId) : null,
+    };
+  }
+  if (pathname === '/docs/embed') {
+    return { view: 'embed-docs' };
+  }
+  if (pathname === '/admin') {
+    return { view: 'admin' };
+  }
+  return { view: 'catalog' };
+}
+
+function VagaPlayShell() {
+  const { isAdmin, signOut } = useAuth();
+  const [route, setRoute] = useState<AppRoute>(() =>
+    parseLocation(window.location.pathname, window.location.search)
+  );
+  const [requestModalOpen, setRequestModalOpen] = useState(false);
+  const [requestPrefill, setRequestPrefill] = useState<RequestPrefill | null>(null);
+  const [catalogFilter, setCatalogFilter] = useState<CatalogTypeFilter>('all');
+
+  useEffect(() => {
+    const onPopState = () => {
+      setRoute(parseLocation(window.location.pathname, window.location.search));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigate = (path: string) => {
+    const fullCurrent = window.location.pathname + window.location.search;
+    if (fullCurrent !== path) {
+      window.history.pushState({}, '', path);
+    }
+    const [p, qs] = path.split('?');
+    setRoute(parseLocation(p, qs ? `?${qs}` : ''));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  if (route.view === 'embed') {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <EmbedViewPage rawPath={route.path} />
+      </Suspense>
+    );
+  }
+
+  const handleWatch = (item: MediaItem) => {
+    navigate(`/watch/${encodeURIComponent(item.slug || String(item.id))}`);
+  };
+
+  const handleWatchMediaId = (
+    mediaItemId: number,
+    sourceId?: number,
+    episodeId?: number | null
+  ) => {
+    const params = new URLSearchParams();
+    if (sourceId) params.set('sourceId', String(sourceId));
+    if (episodeId) params.set('episodeId', String(episodeId));
+    const qs = params.toString();
+    navigate(`/watch/${mediaItemId}${qs ? `?${qs}` : ''}`);
+  };
+
+  const handleOpenRequest = (prefill?: RequestPrefill) => {
+    setRequestPrefill(prefill || null);
+    setRequestModalOpen(true);
+  };
+
+  const handleBrowseCategory = (filter: CatalogTypeFilter) => {
+    setCatalogFilter(filter);
+    navigate('/');
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#090B10] text-[#F1F5F9] overflow-x-clip">
+      {/* EmbedMovies-Inspired Compact Sticky Top Bar (Mobile Safe <= 56px) */}
+      <header className="sticky top-0 z-40 border-b border-white/[0.06] bg-[#090B10]/90 backdrop-blur-md">
+        <div className="mx-auto flex h-14 sm:h-16 max-w-[1360px] items-center justify-between gap-2 sm:gap-4 px-3 sm:px-6 lg:px-8">
+          {/* Left: Hamburger Button (Mobile Only) + Brand Lockup */}
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <a
+              href="/"
+              onClick={(e) => {
+                e.preventDefault();
+                handleBrowseCategory('all');
+              }}
+              className="flex items-center gap-2 font-display text-base sm:text-xl font-bold tracking-tight text-white whitespace-nowrap"
+            >
+              <span className="flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-lg bg-blue-600 text-white shadow-md shadow-blue-600/30">
+                <Play className="h-3.5 w-3.5 sm:h-4 sm:w-4 fill-current ml-0.5" />
+              </span>
+              <span>VagaPlay</span>
+            </a>
+          </div>
+
+          {/* Always-visible navigation (horizontally scrollable on small screens) */}
+          <nav className="vp-nav-scroll flex min-w-0 flex-1 items-center gap-4 overflow-x-auto text-sm font-medium sm:gap-6">
+            <button
+              type="button"
+              onClick={() => handleBrowseCategory('all')}
+              className={`inline-flex items-center gap-1.5 transition-colors ${
+                route.view === 'catalog' && catalogFilter === 'all'
+                  ? 'text-white font-semibold'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <LayoutGrid className="h-4 w-4 text-blue-400" />
+              Início
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBrowseCategory('movie')}
+              className={`inline-flex items-center gap-1.5 transition-colors ${
+                route.view === 'catalog' && catalogFilter === 'movie'
+                  ? 'text-white font-semibold'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Film className="h-4 w-4 text-blue-400" />
+              Filmes
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBrowseCategory('series')}
+              className={`inline-flex items-center gap-1.5 transition-colors ${
+                route.view === 'catalog' && catalogFilter === 'series'
+                  ? 'text-white font-semibold'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Tv className="h-4 w-4 text-blue-400" />
+              Séries
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBrowseCategory('anime')}
+              className={`inline-flex items-center gap-1.5 transition-colors ${
+                route.view === 'catalog' && catalogFilter === 'anime'
+                  ? 'text-white font-semibold'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Sparkles className="h-4 w-4 text-blue-400" />
+              Animes
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/docs/embed')}
+              className={`inline-flex items-center gap-1.5 transition-colors ${
+                route.view === 'embed-docs'
+                  ? 'text-white font-semibold'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Code2 className="h-4 w-4 text-purple-400" />
+              Documentação
+            </button>
+            <button
+              type="button"
+              onClick={() => handleOpenRequest()}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap text-slate-400 transition-colors hover:text-white"
+            >
+              <Send className="h-4 w-4 text-amber-400" />
+              Solicitar
+            </button>
+          </nav>
+
+          {/* Right: Authenticated Admin shortcut (only shown when already signed in as Admin) */}
+          {isAdmin && (
+            <div className="flex items-center gap-2 shrink-0">
+              {route.view !== 'admin' && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin')}
+                  className="hidden sm:inline-flex items-center gap-1.5 rounded-xl border border-blue-500/40 bg-blue-600/20 px-3 py-2 text-xs font-semibold text-blue-300 hover:bg-blue-600 hover:text-white transition-colors"
+                >
+                  <Shield className="h-3.5 w-3.5" />
+                  Admin
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={signOut}
+                className="rounded-xl border border-white/10 bg-[#111520] px-2.5 sm:px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors whitespace-nowrap"
+              >
+                Sair
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+
+
+      {/* Main Viewport */}
+      <main className="mx-auto w-full min-w-0 max-w-[1360px] flex-1 px-3 sm:px-6 lg:px-8 pt-4 sm:pt-8">
+        <Suspense fallback={<RouteFallback />}>
+          {route.view === 'catalog' && (
+            <CatalogPage
+              onWatch={handleWatch}
+              onOpenRequest={handleOpenRequest}
+              onOpenEmbedDocs={() => navigate('/docs/embed')}
+              typeFilter={catalogFilter}
+              onTypeFilterChange={setCatalogFilter}
+              onAdminSecretCode={() => navigate('/admin')}
+            />
+          )}
+          {route.view === 'watch' && (
+            <WatchPage
+              mediaIdOrSlug={route.slug}
+              initialSourceId={route.sourceId}
+              initialEpisodeId={route.episodeId}
+              onBack={() => navigate('/')}
+              onOpenEmbedDocs={() => navigate('/docs/embed')}
+              onOpenRequest={handleOpenRequest}
+            />
+          )}
+          {route.view === 'embed-docs' && <EmbedDocsPage />}
+          {route.view === 'admin' && (
+            <AdminDashboard
+              initialTab={route.tab}
+              onViewSite={(filter) => handleBrowseCategory(filter || 'all')}
+              onWatchMedia={handleWatchMediaId}
+            />
+          )}
+        </Suspense>
+      </main>
+
+      {/* Quiet Footer */}
+      <footer className="border-t border-white/[0.06] py-5 px-3 sm:px-6 lg:px-8">
+        <div className="mx-auto flex max-w-[1360px] flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-500">
+          <span>VagaPlay — Plataforma Independente de Reprodução Multimédia</span>
+          <div className="flex items-center gap-5">
+            <a
+              href="/docs/embed"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate('/docs/embed');
+              }}
+              className="hover:text-slate-300 transition-colors"
+            >
+              Documentação API
+            </a>
+            <button
+              type="button"
+              onClick={() => handleOpenRequest()}
+              className="hover:text-slate-300 transition-colors"
+            >
+              Solicitar Conteúdo
+            </button>
+          </div>
+        </div>
+      </footer>
+
+      <RequestModal
+        isOpen={requestModalOpen}
+        onClose={() => setRequestModalOpen(false)}
+        prefill={requestPrefill}
+      />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <VagaPlayShell />
+    </AuthProvider>
+  );
+}
