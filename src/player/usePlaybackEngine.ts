@@ -83,14 +83,14 @@ export function usePlaybackEngine({
     failedSourceIdsRef.current.clear();
   }, [sourcesFingerprint]);
 
-  // Reset per-source resolution flags when source or episode changes
+  // Reset per-source resolution flags when source changes
   useEffect(() => {
     setUsingProxy(false);
     setForceEmbed(false);
     setAutoMutedByBrowser(false);
     proxyAttemptedRef.current = false;
     mediaRecoveryAttemptedRef.current = false;
-  }, [activeSource?.id, episodeContext?.seasonNumber, episodeContext?.episodeNumber]);
+  }, [activeSource?.id]);
 
   // Step 1: Resolve active source into playable format (video vs embed vs blocked)
   useEffect(() => {
@@ -102,7 +102,6 @@ export function usePlaybackEngine({
     }
 
     const controller = new AbortController();
-    setResolvedSource(null);
     mediaRef.current.resetForSource();
 
     resolveSourcePlayable(
@@ -263,6 +262,26 @@ export function usePlaybackEngine({
         }));
         mediaRef.current.setQualities(levels);
         mediaRef.current.setCurrentQuality(-1);
+        if (hls) {
+          
+          hls.currentLevel = -1;
+        }
+
+        // Aplicar preferência guardada (AUTO por defeito se não disponível)
+        try {
+          const pref = localStorage.getItem('vp-quality-pref');
+          if (pref && pref !== 'auto') {
+            const wantedHeight = Number(pref);
+            const idx = levels.findIndex((l) => l.height === wantedHeight);
+            if (idx >= 0 && hls) {
+              
+              hls.currentLevel = idx;
+              mediaRef.current.setCurrentQuality(idx);
+            }
+          }
+        } catch {
+          /* ignore */
+        }
 
         if (levels.length > 0) {
           const currentLevelIdx = hls.currentLevel;
@@ -375,9 +394,29 @@ export function usePlaybackEngine({
     const video = videoRef.current;
     if (!video || resolvedSource?.mode !== 'video') return;
 
+    const key = () => `vp-progress:${video.currentSrc || video.src || resolvedSource?.url || ''}`;
+    const saveProgress = (t: number, dur: number) => {
+      try {
+        if (!Number.isFinite(t) || t <= 0) return;
+        localStorage.setItem(key(), JSON.stringify({ t, dur }));
+      } catch { /* ignore */ }
+    };
+    const clearProgress = () => { try { localStorage.removeItem(key()); } catch { /* ignore */ } };
+
     const onLoadedMetadata = () => {
       mediaRef.current.setDuration(Number.isFinite(video.duration) ? video.duration : 0);
       mediaRef.current.setStatus(video.paused ? 'ready' : 'playing');
+      // Continuar onde se estava (não repetir o que já se viu)
+      try {
+        const saved = JSON.parse(localStorage.getItem(key()) || 'null');
+        if (saved && typeof saved.t === 'number' && saved.t > 2) {
+          const dur = Number.isFinite(video.duration) ? video.duration : saved.dur || 0;
+          if (dur === 0 || saved.t < dur - 3) {
+            video.currentTime = saved.t;
+            mediaRef.current.setTime(saved.t);
+          }
+        }
+      } catch { /* ignore */ }
       if (video.videoHeight > 0) {
         const height = video.videoHeight;
         const resLabel =
@@ -413,6 +452,7 @@ export function usePlaybackEngine({
     const onPause = () => {
       if (!video.ended) {
         mediaRef.current.setStatus('paused');
+        saveProgress(video.currentTime || 0, Number.isFinite(video.duration) ? video.duration : 0);
       }
     };
     const onWaiting = () => {
@@ -420,6 +460,7 @@ export function usePlaybackEngine({
     };
     const onEnded = () => {
       mediaRef.current.setStatus('ended');
+      clearProgress();
     };
     const onDurationChange = () => {
       if (Number.isFinite(video.duration)) {
@@ -436,6 +477,7 @@ export function usePlaybackEngine({
         // Ignore buffered read errors
       }
       mediaRef.current.setTime(video.currentTime || 0, bufferedEnd);
+      saveProgress(video.currentTime || 0, Number.isFinite(video.duration) ? video.duration : 0);
     };
     const onError = () => {
       // If HLS.js is active, HLS error handler manages recovery/fallback
@@ -530,40 +572,26 @@ export function usePlaybackEngine({
   const setQuality = useCallback((levelIndex: number) => {
     const hls = hlsRef.current;
     if (hls) {
-      hls.currentLevel = levelIndex;
-      if (levelIndex >= 0) {
-        const chosen = hls.levels?.[levelIndex];
-        if (chosen?.height) {
-          const h = chosen.height;
-          const label =
-            h >= 2160
-              ? '4K'
-              : h >= 1440
-                ? '2K'
-                : h >= 1080
-                  ? '1080p'
-                  : h >= 720
-                    ? '720p'
-                    : h >= 540
-                      ? '540p'
-                      : h >= 480
-                        ? '480p'
-                        : h >= 360
-                          ? '360p'
-                          : h >= 240
-                            ? '240p'
-                            : `${h}p`;
-          mediaRef.current.setDetectedResolution(label);
-        }
+      if (levelIndex < 0) {
+        
+        hls.currentLevel = -1;
       } else {
-        const currentLvl =
-          hls.currentLevel >= 0 ? hls.levels?.[hls.currentLevel] : null;
-        if (currentLvl?.height) {
-          mediaRef.current.setDetectedResolution(`${currentLvl.height}p`);
-        }
+        
+        hls.currentLevel = levelIndex;
       }
     }
     mediaRef.current.setCurrentQuality(levelIndex);
+    // Persistência da preferência (respeitando disponibilidade na nova fonte)
+    try {
+      if (levelIndex < 0) {
+        localStorage.setItem('vp-quality-pref', 'auto');
+      } else {
+        const h = hlsRef.current?.levels?.[levelIndex]?.height;
+        localStorage.setItem('vp-quality-pref', h ? String(h) : 'auto');
+      }
+    } catch {
+      /* localStorage indisponível */
+    }
   }, []);
 
   const setAudioTrack = useCallback((trackId: number) => {
@@ -673,7 +701,6 @@ export function usePlaybackEngine({
     orderedSources,
     activeSource,
     resolvedSource,
-    effectiveStreamUrl,
     usingProxy,
     fallbackNotice,
     autoMutedByBrowser,

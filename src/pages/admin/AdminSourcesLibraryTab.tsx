@@ -1,20 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Database,
   Edit3,
   ExternalLink,
-  Folder,
-  FolderOpen,
   Layers,
   Loader2,
   Plus,
   RefreshCw,
   Search,
-  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -35,17 +30,10 @@ interface EnrichedSource {
   isActive: boolean;
   mediaTitle: string;
   mediaType: string;
-  mediaPosterUrl?: string;
-  seasonInfo?: {
-    id: number;
-    seasonNumber: number;
-    title: string;
-  } | null;
   episodeInfo?: {
     seasonNumber: number;
     episodeNumber: number;
     title: string;
-    thumbnailUrl?: string;
   } | null;
   createdAt: string;
 }
@@ -65,15 +53,12 @@ export const AdminSourcesLibraryTab: React.FC<{ onRefreshAll?: () => void }> = (
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'movie' | 'series' | 'anime'>('all');
-  const [expandedMediaId, setExpandedMediaId] = useState<number | null>(null);
-  const [expandedSeasonKey, setExpandedSeasonKey] = useState<string | null>(null);
 
   // Delete modals
   const [sourceToDelete, setSourceToDelete] = useState<EnrichedSource | null>(null);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deletingAll, setDeletingAll] = useState(false);
-  const [deduplicating, setDeduplicating] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Edit existing source modal
@@ -323,21 +308,10 @@ export const AdminSourcesLibraryTab: React.FC<{ onRefreshAll?: () => void }> = (
         if (!resp.ok) {
           throw new Error(data.error || 'Erro ao atualizar episódios.');
         }
-        const added = Number(data.addedCount || 0);
-        const skipped = Number(data.skippedDuplicates || 0);
-        if (added === 0 && skipped > 0) {
-          setFeedback({
-            type: 'err',
-            text: `Nenhum link adicionado: os ${skipped} link(s) já existem no site. Não é permitido adicionar links repetidos.`,
-          });
-        } else {
-          setFeedback({
-            type: 'ok',
-            text: `"${selectedAddMedia.title}" (T${sNum}) atualizado: ${added} link(s) adicionado(s)/atualizado(s)!${
-              skipped > 0 ? ` (${skipped} repetido(s) bloqueado(s))` : ''
-            }`,
-          });
-        }
+        setFeedback({
+          type: 'ok',
+          text: `"${selectedAddMedia.title}" (T${sNum}) atualizado: ${data.addedCount || 0} link(s) adicionado(s)/atualizado(s)! A página do utilizador já está atualizada.`,
+        });
       }
 
       setShowAddModal(false);
@@ -424,190 +398,17 @@ export const AdminSourcesLibraryTab: React.FC<{ onRefreshAll?: () => void }> = (
     }
   };
 
-  const handleDeduplicate = async () => {
-    setDeduplicating(true);
-    setFeedback(null);
-    try {
-      const resp = await authFetch('/api/admin/sources/deduplicate', {
-        method: 'POST',
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        setFeedback({
-          type: 'err',
-          text: data.error || 'Erro ao limpar links repetidos.',
-        });
-      } else {
-        setFeedback({
-          type: 'ok',
-          text: data.message || 'Verificação de links repetidos concluída.',
-        });
-        await loadSources();
-        onRefreshAll?.();
-      }
-    } catch {
-      setFeedback({ type: 'err', text: 'Erro de ligação ao limpar links repetidos.' });
-    } finally {
-      setDeduplicating(false);
-    }
-  };
-
-  const filteredSources = useMemo(
-    () =>
-      sources.filter((s) => {
-        if (filterType !== 'all' && s.mediaType !== filterType) return false;
-        if (!searchQuery.trim()) return true;
-        const q = searchQuery.toLowerCase();
-        return (
-          s.mediaTitle.toLowerCase().includes(q) ||
-          s.url.toLowerCase().includes(q) ||
-          s.quality.toLowerCase().includes(q) ||
-          s.language.toLowerCase().includes(q) ||
-          (s.episodeInfo?.title || '').toLowerCase().includes(q)
-        );
-      }),
-    [filterType, searchQuery, sources]
-  );
-
-  const mediaFolders = useMemo(() => {
-    const map = new Map<
-      number,
-      {
-        mediaItemId: number;
-        mediaTitle: string;
-        mediaType: string;
-        mediaPosterUrl: string;
-        sources: EnrichedSource[];
-        seasonsMap: Map<number, EnrichedSource[]>;
-        generalSources: EnrichedSource[];
-      }
-    >();
-
-    for (const s of filteredSources) {
-      let folder = map.get(s.mediaItemId);
-      if (!folder) {
-        folder = {
-          mediaItemId: s.mediaItemId,
-          mediaTitle: s.mediaTitle,
-          mediaType: s.mediaType,
-          mediaPosterUrl: s.mediaPosterUrl || '',
-          sources: [],
-          seasonsMap: new Map(),
-          generalSources: [],
-        };
-        map.set(s.mediaItemId, folder);
-      }
-      if (!folder.mediaPosterUrl && s.mediaPosterUrl) {
-        folder.mediaPosterUrl = s.mediaPosterUrl;
-      }
-      folder.sources.push(s);
-
-      if (s.mediaType === 'series' || s.mediaType === 'anime') {
-        const sNum = s.episodeInfo?.seasonNumber || s.seasonInfo?.seasonNumber || null;
-        if (sNum !== null) {
-          const arr = folder.seasonsMap.get(sNum) || [];
-          arr.push(s);
-          folder.seasonsMap.set(sNum, arr);
-        } else {
-          folder.generalSources.push(s);
-        }
-      }
-    }
-
-    return Array.from(map.values()).map((folder) => {
-      const seasonsList = Array.from(folder.seasonsMap.entries())
-        .sort((a, b) => a[0] - b[0])
-        .map(([seasonNumber, srcs]) => ({
-          seasonNumber,
-          sources: [...srcs].sort(
-            (a, b) =>
-              (a.episodeInfo?.episodeNumber || 0) -
-              (b.episodeInfo?.episodeNumber || 0)
-          ),
-        }));
-      return {
-        ...folder,
-        seasonsList,
-      };
-    });
-  }, [filteredSources]);
-
-  const toggleMediaFolder = (mediaId: number) => {
-    setExpandedMediaId((prev) => {
-      if (prev === mediaId) {
-        setExpandedSeasonKey(null);
-        return null;
-      }
-      setExpandedSeasonKey(null);
-      return mediaId;
-    });
-  };
-
-  const renderSourceRow = (source: EnrichedSource, showEpLabel: boolean) => (
-    <div
-      key={source.id}
-      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#090B10] px-3.5 py-2.5 text-xs hover:border-white/15 transition-colors"
-    >
-      <div className="min-w-0 flex-1 space-y-1">
-        <div className="flex flex-wrap items-center gap-2">
-          {showEpLabel && source.episodeInfo && (
-            <span className="rounded-md bg-blue-600/20 border border-blue-500/30 px-2 py-0.5 text-[10px] font-mono font-bold text-blue-300">
-              E{String(source.episodeInfo.episodeNumber).padStart(2, '0')}
-              {source.episodeInfo.title &&
-              !/^(?:epis[oó]dio|ep\.?)\s*\d+$/i.test(source.episodeInfo.title.trim())
-                ? ` · ${source.episodeInfo.title}`
-                : ''}
-            </span>
-          )}
-          <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-slate-200 uppercase">
-            {source.format}
-          </span>
-          <span className="font-mono text-slate-300">{source.quality}</span>
-          <span className="text-slate-400">{source.language}</span>
-        </div>
-
-        <a
-          href={source.url}
-          target="_blank"
-          rel="noreferrer"
-          className="font-mono text-[11px] text-slate-400 hover:text-blue-400 hover:underline flex items-center gap-1 max-w-full"
-        >
-          <span className="truncate">{source.url}</span>
-          <ExternalLink className="h-3 w-3 shrink-0" />
-        </a>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={() => handleToggleActive(source)}
-          className={`rounded-full px-2.5 py-1 text-[10px] font-semibold transition-colors ${
-            source.isActive
-              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30'
-              : 'bg-slate-500/20 text-slate-400 border border-slate-500/40 hover:bg-slate-500/30'
-          }`}
-        >
-          {source.isActive ? 'Ativa' : 'Inativa'}
-        </button>
-        <button
-          type="button"
-          onClick={() => openEditModal(source)}
-          className="inline-flex items-center gap-1 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1 text-[11px] font-semibold text-blue-300 hover:bg-blue-500/20 transition-colors"
-        >
-          <Edit3 className="h-3 w-3" />
-          Atualizar
-        </button>
-        <button
-          type="button"
-          onClick={() => setSourceToDelete(source)}
-          className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/20 transition-colors"
-        >
-          <Trash2 className="h-3 w-3" />
-          Remover
-        </button>
-      </div>
-    </div>
-  );
+  const filteredSources = sources.filter((s) => {
+    if (filterType !== 'all' && s.mediaType !== filterType) return false;
+    if (!searchQuery.trim()) return true;
+    const q = searchQuery.toLowerCase();
+    return (
+      s.mediaTitle.toLowerCase().includes(q) ||
+      s.url.toLowerCase().includes(q) ||
+      s.quality.toLowerCase().includes(q) ||
+      s.language.toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div className="space-y-6">
@@ -619,7 +420,7 @@ export const AdminSourcesLibraryTab: React.FC<{ onRefreshAll?: () => void }> = (
             Biblioteca de Fontes Cadastradas
           </h2>
           <p className="text-xs sm:text-sm text-slate-400 mt-1">
-            Conteúdos organizados em pastas. Clique num filme, série ou anime para abrir as suas temporadas e episódios.
+            Edite links existentes ou adicione novos episódios e temporadas para séries e animes com atualização imediata na página do utilizador.
           </p>
         </div>
 
@@ -632,19 +433,6 @@ export const AdminSourcesLibraryTab: React.FC<{ onRefreshAll?: () => void }> = (
           >
             <Plus className="h-3.5 w-3.5" />
             Atualizar Série / Adicionar Links
-          </button>
-          <button
-            type="button"
-            onClick={handleDeduplicate}
-            disabled={deduplicating || loading || sources.length === 0}
-            className="inline-flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500 hover:text-slate-950 transition-all disabled:opacity-50"
-          >
-            {deduplicating ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Sparkles className="h-3.5 w-3.5" />
-            )}
-            Limpar Repetidos
           </button>
           <button
             type="button"
@@ -715,187 +503,120 @@ export const AdminSourcesLibraryTab: React.FC<{ onRefreshAll?: () => void }> = (
         </div>
       </div>
 
-      {/* Grouped Folders Library */}
-      <div className="space-y-2.5">
-        {loading ? (
-          <div className="rounded-2xl border border-white/[0.08] bg-[#12151C] py-12 text-center text-xs text-slate-400">
-            <Loader2 className="h-6 w-6 animate-spin text-blue-400 mx-auto mb-2" />
-            A carregar pastas da biblioteca de fontes...
-          </div>
-        ) : mediaFolders.length === 0 ? (
-          <div className="rounded-2xl border border-white/[0.08] bg-[#12151C] py-12 text-center text-xs text-slate-400">
-            Nenhum conteúdo encontrado nesta pesquisa.
-          </div>
-        ) : (
-          mediaFolders.map((folder) => {
-            const isOpen = expandedMediaId === folder.mediaItemId;
-            const isEpisodic =
-              folder.mediaType === 'series' || folder.mediaType === 'anime';
-            const activeCount = folder.sources.filter((s) => s.isActive).length;
-
-            return (
-              <div
-                key={folder.mediaItemId}
-                className="rounded-2xl border border-white/[0.08] bg-[#12151C] overflow-hidden shadow-lg"
-              >
-                {/* Folder Header (1 entry per Movie / Series / Anime) */}
-                <div
-                  onClick={() => toggleMediaFolder(folder.mediaItemId)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      toggleMediaFolder(folder.mediaItemId);
-                    }
-                  }}
-                  className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 px-4 py-3.5 cursor-pointer hover:bg-white/[0.03] transition-colors"
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    {isOpen ? (
-                      <FolderOpen className="h-5 w-5 text-amber-400 shrink-0" />
-                    ) : (
-                      <Folder className="h-5 w-5 text-blue-400 shrink-0" />
-                    )}
-
-                    {folder.mediaPosterUrl && (
-                      <img
-                        src={folder.mediaPosterUrl}
-                        alt={folder.mediaTitle}
-                        loading="lazy"
-                        className="h-10 w-7 rounded object-cover border border-white/10 shrink-0"
-                      />
-                    )}
-
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-display text-sm font-bold text-white truncate">
-                          {folder.mediaTitle}
-                        </span>
-                        <span className="rounded bg-blue-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-blue-300">
-                          {folder.mediaType === 'movie'
-                            ? 'Filme'
-                            : folder.mediaType === 'anime'
-                              ? 'Anime'
-                              : 'Série'}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
-                        {isEpisodic
-                          ? `${folder.seasonsList.length} temporada(s) · ${folder.sources.length} item(ns) · ${activeCount} ativo(s)`
-                          : `${folder.sources.length} link(s) · ${activeCount} ativo(s)`}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div
-                    className="flex items-center gap-2 shrink-0"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => openAddForMedia(folder.mediaItemId)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/20 transition-colors"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      {isEpisodic ? 'Ep / Temp.' : 'Link'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => toggleMediaFolder(folder.mediaItemId)}
-                      aria-label={isOpen ? 'Fechar pasta' : 'Abrir pasta'}
-                      className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
-                    >
-                      {isOpen ? (
-                        <ChevronDown className="h-4 w-4" />
-                      ) : (
-                        <ChevronRight className="h-4 w-4" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Expanded Folder Contents */}
-                {isOpen && (
-                  <div className="border-t border-white/[0.08] bg-[#0D1016] p-4 space-y-3">
-                    {!isEpisodic ? (
-                      <div className="space-y-2">
-                        {folder.sources.map((src) => renderSourceRow(src, false))}
-                      </div>
-                    ) : (
-                      <div className="space-y-2.5">
-                        {folder.seasonsList.map((seasonGroup) => {
-                          const sKey = `${folder.mediaItemId}:${seasonGroup.seasonNumber}`;
-                          const isSeasonOpen = expandedSeasonKey === sKey;
-                          const seasonActiveCount = seasonGroup.sources.filter(
-                            (s) => s.isActive
-                          ).length;
-
-                          return (
-                            <div
-                              key={sKey}
-                              className="rounded-xl border border-white/[0.08] bg-[#12151C] overflow-hidden"
-                            >
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedSeasonKey((prev) =>
-                                    prev === sKey ? null : sKey
-                                  )
-                                }
-                                className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-white/[0.03] transition-colors"
-                              >
-                                <div className="flex items-center gap-2.5">
-                                  {isSeasonOpen ? (
-                                    <FolderOpen className="h-4 w-4 text-amber-400 shrink-0" />
-                                  ) : (
-                                    <Folder className="h-4 w-4 text-emerald-400 shrink-0" />
-                                  )}
-                                  <span className="text-xs font-bold text-white">
-                                    Temporada {seasonGroup.seasonNumber}
-                                  </span>
-                                  <span className="text-[11px] text-slate-400 tabular-nums">
-                                    ({seasonGroup.sources.length} episódio(s) ·{' '}
-                                    {seasonActiveCount} ativo(s))
-                                  </span>
-                                </div>
-                                {isSeasonOpen ? (
-                                  <ChevronDown className="h-4 w-4 text-slate-400" />
-                                ) : (
-                                  <ChevronRight className="h-4 w-4 text-slate-400" />
-                                )}
-                              </button>
-
-                              {/* Episodes ONLY displayed when this Season is selected */}
-                              {isSeasonOpen && (
-                                <div className="border-t border-white/[0.06] bg-[#0A0D13] p-3 space-y-2">
-                                  {seasonGroup.sources.map((src) =>
-                                    renderSourceRow(src, true)
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-
-                        {folder.generalSources.length > 0 && (
-                          <div className="space-y-2 pt-1">
-                            <p className="text-[11px] font-semibold text-slate-400 px-1">
-                              Fontes Gerais da Série
-                            </p>
-                            {folder.generalSources.map((src) =>
-                              renderSourceRow(src, false)
-                            )}
-                          </div>
+      {/* Sources Table */}
+      <div className="rounded-2xl border border-white/[0.08] bg-[#12151C] overflow-hidden shadow-xl">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs text-slate-300">
+            <thead className="border-b border-white/[0.08] bg-white/[0.02] text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              <tr>
+                <th className="py-3.5 px-4">Conteúdo</th>
+                <th className="py-3.5 px-4">Formato / Qualidade</th>
+                <th className="py-3.5 px-4">URL da Fonte</th>
+                <th className="py-3.5 px-4 text-center">Estado</th>
+                <th className="py-3.5 px-4 text-right">Ações</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/[0.06]">
+              {loading ? (
+                <tr>
+                  <td colSpan={5} className="py-12 text-center text-slate-400">
+                    <Loader2 className="h-6 w-6 animate-spin text-blue-400 mx-auto mb-2" />
+                    A carregar biblioteca de fontes...
+                  </td>
+                </tr>
+              ) : filteredSources.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-12 text-center text-slate-400">
+                    Nenhuma fonte encontrada nesta pesquisa.
+                  </td>
+                </tr>
+              ) : (
+                filteredSources.map((source) => (
+                  <tr key={source.id} className="hover:bg-white/[0.02] transition-colors">
+                    <td className="py-3.5 px-4">
+                      <div className="font-semibold text-white">{source.mediaTitle}</div>
+                      <div className="text-[11px] text-slate-400 flex items-center gap-1.5 mt-0.5">
+                        <span className="capitalize">{source.mediaType}</span>
+                        {source.episodeInfo && (
+                          <>
+                            <span>·</span>
+                            <span className="text-blue-400 font-mono">
+                              T{source.episodeInfo.seasonNumber}:E{source.episodeInfo.episodeNumber}
+                            </span>
+                          </>
                         )}
                       </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })
-        )}
+                    </td>
+
+                    <td className="py-3.5 px-4 whitespace-nowrap">
+                      <span className="rounded bg-blue-500/20 px-2 py-0.5 text-[10px] font-bold text-blue-300 uppercase mr-1.5">
+                        {source.format}
+                      </span>
+                      <span className="font-mono text-slate-300 mr-1.5">{source.quality}</span>
+                      <span className="text-slate-400">{source.language}</span>
+                    </td>
+
+                    <td className="py-3.5 px-4 max-w-xs truncate font-mono text-[11px] text-slate-400">
+                      <a
+                        href={source.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="hover:text-blue-400 hover:underline flex items-center gap-1"
+                      >
+                        <span className="truncate">{source.url}</span>
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                      </a>
+                    </td>
+
+                    <td className="py-3.5 px-4 text-center whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleActive(source)}
+                        className={`rounded-full px-2.5 py-1 text-[10px] font-semibold transition-colors ${
+                          source.isActive
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30'
+                            : 'bg-slate-500/20 text-slate-400 border border-slate-500/40 hover:bg-slate-500/30'
+                        }`}
+                      >
+                        {source.isActive ? 'Ativa' : 'Inativa'}
+                      </button>
+                    </td>
+
+                    <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(source)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1.5 text-xs font-semibold text-blue-300 hover:bg-blue-500/20 transition-colors"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                          Atualizar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openAddForMedia(source.mediaItemId)}
+                          title="Adicionar novos episódios ou links a este título"
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          {source.mediaType === 'movie' ? 'Link' : 'Ep'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSourceToDelete(source)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 transition-colors"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Remover
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       {/* Edit Existing Source Modal */}

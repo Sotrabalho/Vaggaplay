@@ -1,13 +1,6 @@
 import React from 'react';
-import {
-  AlertCircle,
-  ExternalLink,
-  Layers,
-  RefreshCw,
-  Send,
-} from 'lucide-react';
+import { AlertCircle, RefreshCw, Send } from 'lucide-react';
 import { VideoSource } from '../../types/vagaplay';
-import { getSourceDisplayLabel } from '../sourceResolution';
 
 interface PlayerErrorOverlayProps {
   message: string;
@@ -51,13 +44,8 @@ function sanitizeUserErrorMessage(msg?: string): string {
 
 export const PlayerErrorOverlay: React.FC<PlayerErrorOverlayProps> = ({
   message,
-  hasMultipleSources,
-  canTryEmbedFallback,
   onRetry,
-  onNextSource,
-  onTryEmbedFallback,
   onRequestContent,
-  activeSource,
 }) => {
   const cleanMessage = sanitizeUserErrorMessage(message);
 
@@ -78,11 +66,6 @@ export const PlayerErrorOverlay: React.FC<PlayerErrorOverlayProps> = ({
           <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
             {cleanMessage}
           </p>
-          {activeSource && (
-            <p className="text-[11px] text-slate-400">
-              Fonte: {getSourceDisplayLabel(activeSource)}
-            </p>
-          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -90,35 +73,11 @@ export const PlayerErrorOverlay: React.FC<PlayerErrorOverlayProps> = ({
             type="button"
             data-vp-control="true"
             onClick={onRetry}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-blue-500 active:scale-95 transition-all touch-manipulation"
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-red-500 active:scale-95 transition-all touch-manipulation"
           >
             <RefreshCw className="h-4 w-4" />
             Tentar novamente
           </button>
-
-          {hasMultipleSources && (
-            <button
-              type="button"
-              data-vp-control="true"
-              onClick={onNextSource}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/15 bg-white/5 px-4 py-2 text-xs sm:text-sm font-medium text-white hover:bg-white/10 active:scale-95 transition-all touch-manipulation"
-            >
-              <Layers className="h-4 w-4 text-blue-400" />
-              Próxima fonte
-            </button>
-          )}
-
-          {canTryEmbedFallback && (
-            <button
-              type="button"
-              data-vp-control="true"
-              onClick={onTryEmbedFallback}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/15 bg-white/5 px-4 py-2 text-xs sm:text-sm font-medium text-slate-200 hover:bg-white/10 active:scale-95 transition-all touch-manipulation"
-            >
-              <ExternalLink className="h-4 w-4 text-amber-400" />
-              Modo Embed
-            </button>
-          )}
 
           {onRequestContent && (
             <button

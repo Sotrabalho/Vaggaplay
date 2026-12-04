@@ -11,7 +11,7 @@
   body {
     overflow-x: clip;
     max-width: 100%;
-    background-color: #090b10;
+    background-color: var(--vp-bg, #090b10);
   }
 
   html {
@@ -102,3 +102,83 @@ select:focus-visible {
 ::-webkit-scrollbar-thumb:hover {
   background: #374151;
 }
+
+/* ---------- Paleta: preto + vermelho (identidade VagaPlay) ---------- */
+.bg-blue-600{background-color:#dc2626!important}
+.bg-blue-500{background-color:#ef4444!important}
+.bg-blue-700{background-color:#b91c1c!important}
+.hover\:bg-blue-500:hover{background-color:#ef4444!important}
+.hover\:bg-blue-600:hover{background-color:#dc2626!important}
+.bg-blue-600\/20{background-color:rgba(220,38,38,.2)!important}
+.bg-blue-500\/10{background-color:rgba(239,68,68,.1)!important}
+.bg-blue-500\/15{background-color:rgba(239,68,68,.15)!important}
+.bg-blue-600\/15{background-color:rgba(220,38,38,.15)!important}
+.text-blue-400{color:#f87171!important}
+.text-blue-300{color:#fca5a5!important}
+.text-blue-200{color:#fecaca!important}
+.border-blue-500\/30{border-color:rgba(239,68,68,.3)!important}
+.border-blue-500\/40{border-color:rgba(239,68,68,.4)!important}
+.border-blue-500\/50{border-color:rgba(239,68,68,.5)!important}
+.hover\:border-blue-500\/50:hover{border-color:rgba(239,68,68,.5)!important}
+.shadow-blue-600\/25{box-shadow:0 10px 30px -12px rgba(220,38,38,.55)!important}
+.shadow-blue-600\/20{box-shadow:0 10px 30px -14px rgba(220,38,38,.5)!important}
+.shadow-blue-500\/50{box-shadow:0 0 18px rgba(239,68,68,.7)!important}
+.from-blue-400,.via-blue-500,.to-indigo-400{--tw-gradient-from:#f87171;--tw-gradient-via:#ef4444;--tw-gradient-to:#dc2626}
+.focus\:border-blue-500:focus{border-color:#ef4444!important}
+.ring-blue-500{--tw-ring-color:#ef4444}
+
+/* Animações leves */
+@keyframes vp-rise { from { opacity:0; transform:translateY(10px) } to { opacity:1; transform:none } }
+.vp-card-anim { animation: vp-rise .35s ease both; }
+.vp-card-anim:nth-child(2n) { animation-delay:.04s }
+.vp-card-anim:nth-child(3n) { animation-delay:.08s }
+button { transition: transform .15s ease, background-color .15s ease, border-color .15s ease, box-shadow .15s ease; }
+/* Verde antigo -> vermelho da marca */
+.text-emerald-400{color:#f87171!important}
+.text-emerald-300{color:#fca5a5!important}
+.text-emerald-200{color:#fecaca!important}
+.bg-emerald-500{background-color:#ef4444!important}
+.bg-emerald-600{background-color:#dc2626!important}
+.hover\:bg-emerald-500:hover{background-color:#ef4444!important}
+.bg-emerald-500\/10{background-color:rgba(239,68,68,.1)!important}
+.bg-emerald-500\/15{background-color:rgba(239,68,68,.15)!important}
+.bg-emerald-500\/20{background-color:rgba(239,68,68,.2)!important}
+.border-emerald-500\/30{border-color:rgba(239,68,68,.3)!important}
+.border-emerald-500\/40{border-color:rgba(239,68,68,.4)!important}
+.shadow-emerald-600\/25{box-shadow:0 10px 30px -12px rgba(220,38,38,.55)!important}
+
+.bg-blue-600\/95{background-color:#dc2626!important}
+.text-red-500{color:#ef4444!important}
+
+/* ---------- Painel administrativo: vermelho, botoes com animacao, responsivo ---------- */
+.bg-amber-500{background-color:#dc2626!important}
+.hover\:bg-amber-500:hover{background-color:#dc2626!important}
+.hover\:bg-amber-400:hover{background-color:#ef4444!important}
+.bg-amber-500\/5{background-color:rgba(220,38,38,.05)!important}
+.bg-amber-500\/10{background-color:rgba(220,38,38,.1)!important}
+.bg-amber-500\/15{background-color:rgba(220,38,38,.15)!important}
+.bg-amber-500\/20{background-color:rgba(220,38,38,.2)!important}
+.bg-amber-500\/30{background-color:rgba(220,38,38,.3)!important}
+.bg-amber-500\/40{background-color:rgba(220,38,38,.4)!important}
+.bg-amber-50{background-color:#fee2e2!important}
+.text-amber-200{color:#fecaca!important}
+.text-amber-300{color:#fca5a5!important}
+.text-amber-300\/90{color:rgba(252,165,165,.9)!important}
+.text-amber-400{color:#f87171!important}
+.hover\:text-amber-300:hover{color:#fca5a5!important}
+.border-amber-400\/50{border-color:rgba(248,113,113,.5)!important}
+.border-amber-500\/20{border-color:rgba(220,38,38,.2)!important}
+.border-amber-500\/30{border-color:rgba(220,38,38,.3)!important}
+.border-amber-500\/40{border-color:rgba(220,38,38,.4)!important}
+.accent-amber-500{accent-color:#dc2626!important}
+
+.admin-scope button {
+  transition: transform .15s ease, background-color .15s ease, border-color .15s ease, box-shadow .15s ease, filter .15s ease;
+}
+.admin-scope button:hover { filter: brightness(1.08); }
+.admin-scope button:active { transform: scale(.96); filter: brightness(.98); }
+.admin-scope button:focus-visible { outline: 2px solid rgba(239,68,68,.75); outline-offset: 2px; }
+
+
+/* Botoes vermelhos no admin: letras brancas por cima */
+.admin-scope .bg-red-600,.admin-scope .bg-red-500,.admin-scope .bg-amber-500,.bg-amber-500{color:#fff!important}

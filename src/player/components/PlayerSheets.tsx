@@ -2,6 +2,7 @@ import React from 'react';
 import { Check, ListVideo, X } from 'lucide-react';
 import { Episode } from '../../types/vagaplay';
 import { ActiveSheet } from '../types';
+import { proxiedImage } from '../../lib/imageProxy';
 
 interface PlayerSheetsProps {
   activeSheet: ActiveSheet;
@@ -112,18 +113,33 @@ export const PlayerSheets: React.FC<PlayerSheetsProps> = ({
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <span
-                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-mono font-semibold transition-colors ${
-                          isActive
-                            ? 'bg-[var(--vp-accent,#3b82f6)] text-white shadow-sm shadow-[var(--vp-accent-glow,rgba(59,130,246,0.4))]'
-                            : 'bg-white/10 text-slate-300 group-hover:bg-white/20 group-hover:text-white'
+                      <div
+                        className={`relative h-12 w-20 shrink-0 overflow-hidden rounded-lg border border-white/10 ${
+                          isActive ? 'border-[var(--vp-accent,#3b82f6)]' : ''
                         }`}
+                        style={{ background: 'linear-gradient(135deg, rgba(255,255,255,0.08), rgba(0,0,0,0.4))' }}
                       >
-                        {ep.episodeNumber}
-                      </span>
+                        {ep.thumbnailUrl && (
+                          <img
+                            src={proxiedImage(ep.thumbnailUrl)}
+                            alt=""
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            className="h-full w-full object-cover"
+                            onError={(event) => { event.currentTarget.style.visibility = 'hidden'; }}
+                          />
+                        )}
+                        <span
+                          className="absolute bottom-0 right-0 rounded-tl-md bg-black/75 px-1.5 text-[10px] font-bold tabular-nums text-white"
+                        >
+                          {ep.episodeNumber}
+                        </span>
+                      </div>
                       <div className="min-w-0">
                         <span className="truncate block text-xs sm:text-sm font-medium">
-                          {ep.title || `Episódio ${ep.episodeNumber}`}
+                          {ep.title && !/^(?:epis[oó]dio|episode|ep)\s*\.?\s*\d+$/i.test(ep.title.trim())
+                            ? ep.title
+                            : `T${ep.seasonNumber ?? ''} · E${ep.episodeNumber}`}
                         </span>
                         {ep.synopsis && (
                           <span className="text-[11px] text-slate-400 line-clamp-1">

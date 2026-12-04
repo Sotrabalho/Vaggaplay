@@ -4,8 +4,7 @@ import {
   Film,
   LayoutGrid,
   Loader2,
-  Play,
-  Send,
+  Search,
   Shield,
   Sparkles,
   Tv,
@@ -48,7 +47,13 @@ type AppRoute =
   | { view: 'admin'; tab?: AdminTab };
 
 function parseLocation(pathname: string, search = ''): AppRoute {
-  if (pathname.startsWith('/embed')) {
+  if (
+    pathname.startsWith('/embed') ||
+    pathname.startsWith('/filme') ||
+    pathname.startsWith('/serie') ||
+    pathname.startsWith('/movie') ||
+    pathname.startsWith('/series')
+  ) {
     return { view: 'embed', path: pathname };
   }
   if (pathname.startsWith('/admin')) {
@@ -84,6 +89,41 @@ function VagaPlayShell() {
   const [requestModalOpen, setRequestModalOpen] = useState(false);
   const [requestPrefill, setRequestPrefill] = useState<RequestPrefill | null>(null);
   const [catalogFilter, setCatalogFilter] = useState<CatalogTypeFilter>('all');
+  const [navigating, setNavigating] = useState(false);
+  const [headerSearch, setHeaderSearch] = useState('');
+  document.documentElement.classList.add('dark');
+  document.documentElement.classList.remove('light');
+
+  // Favicon definido pela administração (com fallback para o incluído no projeto).
+  useEffect(() => {
+    fetch('/api/branding')
+      .then((r) => r.json())
+      .then((d) => {
+        if (!d.faviconUrl) return;
+        let link = document.querySelector<HTMLLinkElement>("link[rel='icon']");
+        if (!link) {
+          link = document.createElement('link');
+          link.rel = 'icon';
+          document.head.appendChild(link);
+        }
+        link.href = d.faviconUrl;
+      })
+      .catch(() => {});
+  }, []);
+
+  // Visita REAL e anónima: um identificador aleatório guardado só no navegador.
+  useEffect(() => {
+    let vid = localStorage.getItem('vp-vid');
+    if (!vid) {
+      vid = crypto.randomUUID();
+      localStorage.setItem('vp-vid', vid);
+    }
+    fetch('/api/analytics/view', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visitorId: vid }),
+    }).catch(() => {});
+  }, [route.view]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -94,6 +134,8 @@ function VagaPlayShell() {
   }, []);
 
   const navigate = (path: string) => {
+    // Indica carregamento, apresenta já a informação (o conteúdo faz fetch próprio com skeleton).
+    setNavigating(true);
     const fullCurrent = window.location.pathname + window.location.search;
     if (fullCurrent !== path) {
       window.history.pushState({}, '', path);
@@ -101,6 +143,7 @@ function VagaPlayShell() {
     const [p, qs] = path.split('?');
     setRoute(parseLocation(p, qs ? `?${qs}` : ''));
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.setTimeout(() => setNavigating(false), 100);
   };
 
   if (route.view === 'embed') {
@@ -112,6 +155,7 @@ function VagaPlayShell() {
   }
 
   const handleWatch = (item: MediaItem) => {
+    clearSearch();
     navigate(`/watch/${encodeURIComponent(item.slug || String(item.id))}`);
   };
 
@@ -132,16 +176,40 @@ function VagaPlayShell() {
     setRequestModalOpen(true);
   };
 
+  const clearSearch = () => {
+    setHeaderSearch('');
+    window.dispatchEvent(new CustomEvent('vp-search', { detail: '' }));
+  };
+
   const handleBrowseCategory = (filter: CatalogTypeFilter) => {
+    clearSearch();
     setCatalogFilter(filter);
-    navigate('/');
+    // Se já estamos no catálogo, não precisamos de navegar outra vez (resposta imediata).
+    if (route.view !== 'catalog') navigate('/');
+  };
+
+  const handleHeaderSearch = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = headerSearch.trim();
+    // Atalho secreto para a área administrativa.
+    if (q.toUpperCase() === 'ADMV') {
+      clearSearch();
+      navigate('/admin');
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('vp-search', { detail: q }));
+    if (route.view !== 'catalog') navigate('/');
   };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#090B10] text-[#F1F5F9] overflow-x-clip">
+      {navigating && (
+        <div className="fixed inset-x-0 top-0 z-[60] h-1 bg-blue-500 shadow-lg shadow-blue-500/50 animate-pulse" aria-label="A carregar" />
+      )}
+
       {/* EmbedMovies-Inspired Compact Sticky Top Bar (Mobile Safe <= 56px) */}
       <header className="sticky top-0 z-40 border-b border-white/[0.06] bg-[#090B10]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-14 sm:h-16 max-w-[1360px] items-center justify-between gap-2 sm:gap-4 px-3 sm:px-6 lg:px-8">
+        <div className="relative mx-auto flex h-14 sm:h-16 max-w-[1360px] items-center justify-between gap-2 sm:gap-4 px-3 sm:px-6 lg:px-8">
           {/* Left: Hamburger Button (Mobile Only) + Brand Lockup */}
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             <a
@@ -152,85 +220,54 @@ function VagaPlayShell() {
               }}
               className="flex items-center gap-2 font-display text-base sm:text-xl font-bold tracking-tight text-white whitespace-nowrap"
             >
-              <span className="flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-lg bg-blue-600 text-white shadow-md shadow-blue-600/30">
-                <Play className="h-3.5 w-3.5 sm:h-4 sm:w-4 fill-current ml-0.5" />
+              <span className="font-display lowercase tracking-tight">
+                vaga<span className="text-red-500">play</span>
               </span>
-              <span>VagaPlay</span>
             </a>
           </div>
 
-          {/* Always-visible navigation (horizontally scrollable on small screens) */}
-          <nav className="vp-nav-scroll flex min-w-0 flex-1 items-center gap-4 overflow-x-auto text-sm font-medium sm:gap-6">
+          {/* Always-visible navigation (centered, never hidden behind search) */}
+          <nav className="vp-nav-scroll hidden min-w-0 flex-1 items-center justify-center gap-4 overflow-x-auto text-sm font-medium md:flex lg:gap-6">
             <button
               type="button"
               onClick={() => handleBrowseCategory('all')}
-              className={`inline-flex items-center gap-1.5 transition-colors ${
-                route.view === 'catalog' && catalogFilter === 'all'
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                route.view === 'catalog'
                   ? 'text-white font-semibold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              <LayoutGrid className="h-4 w-4 text-blue-400" />
-              Início
+              <LayoutGrid className="h-4 w-4 text-red-400" />
+              Catálogo
             </button>
             <button
               type="button"
-              onClick={() => handleBrowseCategory('movie')}
-              className={`inline-flex items-center gap-1.5 transition-colors ${
-                route.view === 'catalog' && catalogFilter === 'movie'
-                  ? 'text-white font-semibold'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Film className="h-4 w-4 text-blue-400" />
-              Filmes
-            </button>
-            <button
-              type="button"
-              onClick={() => handleBrowseCategory('series')}
-              className={`inline-flex items-center gap-1.5 transition-colors ${
-                route.view === 'catalog' && catalogFilter === 'series'
-                  ? 'text-white font-semibold'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Tv className="h-4 w-4 text-blue-400" />
-              Séries
-            </button>
-            <button
-              type="button"
-              onClick={() => handleBrowseCategory('anime')}
-              className={`inline-flex items-center gap-1.5 transition-colors ${
-                route.view === 'catalog' && catalogFilter === 'anime'
-                  ? 'text-white font-semibold'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Sparkles className="h-4 w-4 text-blue-400" />
-              Animes
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/docs/embed')}
-              className={`inline-flex items-center gap-1.5 transition-colors ${
+              onClick={() => { clearSearch(); navigate('/docs/embed'); }}
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
                 route.view === 'embed-docs'
                   ? 'text-white font-semibold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              <Code2 className="h-4 w-4 text-purple-400" />
+              <Code2 className="h-4 w-4 text-red-400" />
               Documentação
-            </button>
-            <button
-              type="button"
-              onClick={() => handleOpenRequest()}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap text-slate-400 transition-colors hover:text-white"
-            >
-              <Send className="h-4 w-4 text-amber-400" />
-              Solicitar
             </button>
           </nav>
 
+          {/* Pesquisa no topo (o admin já tem a sua própria pesquisa) */}
+          {route.view !== 'admin' && (
+          <form onSubmit={handleHeaderSearch} className="relative shrink-0 w-36 sm:w-40 md:w-44 lg:w-52">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-red-400" />
+            <input
+              type="search"
+              value={headerSearch}
+              onChange={(e) => setHeaderSearch(e.target.value)}
+              placeholder="Pesquisar..."
+              aria-label="Pesquisar no catálogo"
+              className="w-full min-h-[38px] rounded-xl border border-white/10 bg-[#111520] pl-9 pr-3 py-1.5 text-xs sm:text-sm text-white placeholder-slate-500 focus:border-red-500 focus:outline-none"
+            />
+          </form>
+          )}
           {/* Right: Authenticated Admin shortcut (only shown when already signed in as Admin) */}
           {isAdmin && (
             <div className="flex items-center gap-2 shrink-0">
@@ -256,7 +293,31 @@ function VagaPlayShell() {
         </div>
       </header>
 
-
+      {/* Filtros do catálogo — sempre no topo */}
+      <div className="sticky top-14 z-30 border-b border-white/[0.06] bg-[#090B10]/95 backdrop-blur-md max-md:order-last max-md:bottom-0 max-md:top-auto">
+        <div className="vp-nav-scroll mx-auto flex max-w-[1360px] flex-wrap items-center justify-center gap-2 overflow-x-auto px-3 py-2 sm:px-6 lg:px-8 md:flex-nowrap md:justify-end">
+          {([
+            ['all', 'Todos', LayoutGrid],
+            ['movie', 'Filmes', Film],
+            ['series', 'Séries', Tv],
+            ['anime', 'Animes', Sparkles],
+          ] as const).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => handleBrowseCategory(id)}
+              className={`inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                catalogFilter === id
+                  ? 'bg-red-600 text-white shadow-lg shadow-red-600/25'
+                  : 'border border-white/10 bg-[#111520] text-slate-300 hover:text-white'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
 
       {/* Main Viewport */}
       <main className="mx-auto w-full min-w-0 max-w-[1360px] flex-1 px-3 sm:px-6 lg:px-8 pt-4 sm:pt-8">
@@ -301,19 +362,13 @@ function VagaPlayShell() {
               href="/docs/embed"
               onClick={(e) => {
                 e.preventDefault();
+                clearSearch();
                 navigate('/docs/embed');
               }}
               className="hover:text-slate-300 transition-colors"
             >
               Documentação API
             </a>
-            <button
-              type="button"
-              onClick={() => handleOpenRequest()}
-              className="hover:text-slate-300 transition-colors"
-            >
-              Solicitar Conteúdo
-            </button>
           </div>
         </div>
       </footer>

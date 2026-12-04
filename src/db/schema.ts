@@ -1,6 +1,7 @@
 import { relations } from 'drizzle-orm';
 import {
   boolean,
+  date,
   integer,
   jsonb,
   pgTable,
@@ -217,6 +218,20 @@ export const systemSettings = pgTable('system_settings', {
   key: text('key').primaryKey(),
   valueJson: jsonb('value_json').$type<Record<string, unknown>>().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// Estatísticas reais e anónimas de visitas (sem dados pessoais)
+export const pageViews = pgTable('page_views', {
+  day: date('day').primaryKey(),
+  totalViews: integer('total_views').notNull().default(0),
+  uniqueVisitors: integer('unique_visitors').notNull().default(0),
+});
+
+export const visitorDays = pgTable('visitor_days', {
+  key: text('key').primaryKey(),
+  visitorId: text('visitor_id').notNull(),
+  day: date('day').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
 export const mediaItemsRelations = relations(mediaItems, ({ many }) => ({

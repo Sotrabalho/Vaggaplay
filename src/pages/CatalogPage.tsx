@@ -3,16 +3,7 @@ import { motion } from 'motion/react';
 import {
   ArrowRight,
   Code2,
-  Film,
-  Layers,
-  LayoutGrid,
   Play,
-  Search,
-  Send,
-  ShieldCheck,
-  Sparkles,
-  Tv,
-  Zap,
 } from 'lucide-react';
 import { MediaItem } from '../types/vagaplay';
 import { AdSlot } from '../components/AdSlot';
@@ -36,17 +27,6 @@ const TYPE_LABELS: Record<string, string> = {
   anime: 'Anime',
 };
 
-const FILTER_TABS: Array<{
-  id: CatalogTypeFilter;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  { id: 'all', label: 'Todos', icon: LayoutGrid },
-  { id: 'movie', label: 'Filmes', icon: Film },
-  { id: 'series', label: 'Séries', icon: Tv },
-  { id: 'anime', label: 'Animes', icon: Sparkles },
-];
-
 function buildCatalogSignature(list: MediaItem[]): string {
   return list
     .map(
@@ -69,13 +49,25 @@ export const CatalogPage: React.FC<CatalogPageProps> = ({
   const [searchInput, setSearchInput] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
   const [localFilter, setLocalFilter] = useState<CatalogTypeFilter>('all');
-  const [visibleLimit, setVisibleLimit] = useState(18);
+  const PAGE_SIZE = 20; // 5 colunas x 4 linhas
+  const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+
+
+  const handleLoadMore = () => {
+    // Os dados já estão no navegador; revelar o próximo bloco não é um carregamento fingido.
+    setVisibleLimit((current) => {
+      let next = current + PAGE_SIZE;
+      const restantes = items.length - next;
+      if (restantes > 0 && restantes < 3) next = items.length;
+      return next;
+    });
+  };
   const signatureRef = useRef<string>('');
 
   const typeFilter = controlledFilter !== undefined ? controlledFilter : localFilter;
 
   useEffect(() => {
-    setVisibleLimit(18);
+    setVisibleLimit(PAGE_SIZE);
   }, [appliedSearch, typeFilter]);
 
   useEffect(() => {
@@ -93,6 +85,17 @@ export const CatalogPage: React.FC<CatalogPageProps> = ({
     }, 300);
     return () => window.clearTimeout(timer);
   }, [onAdminSecretCode, searchInput]);
+
+  // Pesquisa lançada a partir da barra do topo
+  useEffect(() => {
+    const onSearch = (e: Event) => {
+      const q = (e as CustomEvent<string>).detail || '';
+      setAppliedSearch(q);
+      setSearchInput('');
+    };
+    window.addEventListener('vp-search', onSearch);
+    return () => window.removeEventListener('vp-search', onSearch);
+  }, []);
 
   // Clear typed text from the search box automatically once search results appear
   useEffect(() => {
@@ -211,15 +214,10 @@ export const CatalogPage: React.FC<CatalogPageProps> = ({
             transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
             className="relative z-10 mx-auto max-w-3xl text-center space-y-5 sm:space-y-6"
           >
-            <div className="inline-flex items-center gap-2 rounded-full border border-blue-500/30 bg-blue-500/10 px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-blue-300">
-              <Sparkles className="h-3.5 w-3.5" />
-              Player inteligente · Catálogo independente
-            </div>
-
             <h1 className="font-display text-[clamp(1.85rem,4.8vw,3.5rem)] font-bold tracking-tight text-white leading-[1.1] [text-wrap:balance]">
               O catálogo cinema com{' '}
               <span className="bg-gradient-to-r from-blue-400 via-blue-500 to-indigo-400 bg-clip-text text-transparent">
-                player inteligente integrado
+                o seu cinema em qualquer lugar
               </span>
             </h1>
 
@@ -277,41 +275,6 @@ export const CatalogPage: React.FC<CatalogPageProps> = ({
               </div>
             </div>
 
-            <div className="mx-auto mt-7 grid max-w-3xl grid-cols-1 gap-3 border-t border-white/[0.08] pt-6 text-left sm:grid-cols-3">
-              <div className="flex items-start gap-2.5">
-                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-blue-500/15 text-blue-400">
-                  <Zap className="h-3.5 w-3.5" />
-                </span>
-                <div>
-                  <p className="text-xs font-semibold text-white">Fontes inteligentes</p>
-                  <p className="mt-0.5 text-[11px] text-slate-400">
-                    {totalSources} fonte(s) ativa(s) · resolução automática
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-start gap-2.5">
-                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
-                  <Layers className="h-3.5 w-3.5" />
-                </span>
-                <div>
-                  <p className="text-xs font-semibold text-white">Episódios organizados</p>
-                  <p className="mt-0.5 text-[11px] text-slate-400">
-                    {totalEpisodes} episódio(s) por temporada
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-start gap-2.5">
-                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-purple-500/15 text-purple-400">
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                </span>
-                <div>
-                  <p className="text-xs font-semibold text-white">Embed simples</p>
-                  <p className="mt-0.5 text-[11px] text-slate-400">
-                    API pública · integração por iframe
-                  </p>
-                </div>
-              </div>
-            </div>
           </motion.div>
         </section>
       )}
@@ -327,84 +290,19 @@ export const CatalogPage: React.FC<CatalogPageProps> = ({
               {catalogHeading}
             </h2>
             <p className="text-xs sm:text-sm text-slate-400">
-              Apenas títulos com fontes ativas adicionadas aparecem aqui automaticamente.
+              Filmes, séries e animes. O que procura, num só lugar.
             </p>
           </div>
 
-          <div className="flex flex-col sm:items-end gap-3 w-full lg:w-auto min-w-0">
-            {/* Animated Segmented Category Bar */}
-            <div className="grid grid-cols-4 sm:flex items-center gap-1 rounded-2xl border border-white/[0.08] bg-[#111520] p-1 w-full sm:w-auto">
-              {FILTER_TABS.map((tab) => {
-                const Icon = tab.icon;
-                const active = typeFilter === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setTypeFilter(tab.id)}
-                    className={`relative flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-2 sm:px-3.5 py-2 text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap min-w-0 ${
-                      active ? 'text-white font-semibold' : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId="catalog-active-tab"
-                        transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                        className="absolute inset-0 rounded-xl bg-blue-600 shadow-sm shadow-blue-600/30"
-                      />
-                    )}
-                    <Icon className="relative z-10 h-3.5 w-3.5 shrink-0 hidden xs:block sm:block" />
-                    <span className="relative z-10 truncate">{tab.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-end gap-2 w-full sm:w-auto">
-              {appliedSearch && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAppliedSearch('');
-                    setSearchInput('');
-                  }}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-blue-500/30 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-300 hover:bg-blue-500/20 transition-colors"
-                >
-                  Limpar filtro
-                </button>
-              )}
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const trimmed = searchInput.trim();
-                  if (trimmed.toUpperCase() === 'ADMV') {
-                    setSearchInput('');
-                    setAppliedSearch('');
-                    onAdminSecretCode?.();
-                    return;
-                  }
-                  if (trimmed) {
-                    setAppliedSearch(trimmed);
-                    setSearchInput('');
-                  } else {
-                    setAppliedSearch('');
-                  }
-                }}
-                className="relative w-full sm:w-56 md:w-64"
-              >
-                <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-500" />
-                <input
-                  type="search"
-                  value={searchInput}
-                  onChange={(e) => handleSearchInputChange(e.target.value)}
-                  placeholder="Pesquisar..."
-                  className="w-full min-h-[38px] rounded-xl border border-white/[0.08] bg-[#111520] pl-9 pr-3 py-1.5 text-xs sm:text-sm text-white placeholder-slate-500 focus:border-blue-500 focus:outline-none"
-                />
-              </form>
-            </div>
-          </div>
-        </div>
+          {appliedSearch && (
+            <button
+              type="button"
+              onClick={() => { setAppliedSearch(''); setSearchInput(''); }}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 transition-colors"
+            >
+              Limpar pesquisa: {appliedSearch}
+            </button>
+          )}        </div>
 
         {/* Catalog Grid or Empty / Request State (NO imaginary covers or cards) */}
         {loading ? (
@@ -418,7 +316,7 @@ export const CatalogPage: React.FC<CatalogPageProps> = ({
           </div>
         ) : items.length > 0 ? (
           <div className="space-y-8">
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-5">
               {items.slice(0, visibleLimit).map((item, idx) => (
                 <motion.button
                   key={item.id}
@@ -437,7 +335,7 @@ export const CatalogPage: React.FC<CatalogPageProps> = ({
                     setSearchInput('');
                     onWatch(item);
                   }}
-                  className="group text-left focus-visible:outline-none min-w-0"
+                  className="vp-card-anim group text-left focus-visible:outline-none min-w-0"
                 >
                   <div className="relative aspect-[2/3] w-full overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111520] shadow-lg shadow-black/30 group-hover:border-blue-500/50 transition-colors">
                     <MediaPoster
@@ -486,8 +384,8 @@ export const CatalogPage: React.FC<CatalogPageProps> = ({
               <div className="pt-4 pb-2 text-center">
                 <button
                   type="button"
-                  onClick={() => setVisibleLimit((v) => v + 18)}
-                  className="inline-flex min-h-[46px] items-center gap-2 rounded-xl border border-blue-500/40 bg-blue-600/20 px-8 py-3 text-sm font-semibold text-blue-300 hover:bg-blue-600 hover:text-white transition-all shadow-lg shadow-blue-600/20 active:scale-[0.98]"
+                  onClick={handleLoadMore}
+                  className="inline-flex min-h-[46px] items-center gap-2 rounded-xl border border-red-500/40 bg-red-600/20 px-8 py-3 text-sm font-semibold text-red-300 hover:bg-red-600 hover:text-white transition-all shadow-lg shadow-red-600/20 active:scale-[0.98]"
                 >
                   Ver mais ({items.length - visibleLimit} restantes)
                 </button>
@@ -504,24 +402,12 @@ export const CatalogPage: React.FC<CatalogPageProps> = ({
             <p className="text-xs sm:text-sm text-slate-400 mt-3 leading-relaxed">
               {appliedSearch.trim()
                 ? 'Este título ainda não foi adicionado com fonte ativa no site. Envie uma solicitação abaixo para que a administração analise e disponibilize.'
-                : 'Apenas filmes, séries e animes adicionados com fontes ativas aparecem aqui. A página atualiza-se automaticamente assim que houver novidades, ou pode solicitar um título abaixo.'}
+                : 'Nenhum título disponível ainda. A página atualiza-se automaticamente assim que houver novidades.'}
             </p>
 
-            <div className="mt-6">
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenRequest({
-                    title: appliedSearch.trim() || '',
-                    mediaType: typeFilter === 'all' ? 'movie' : typeFilter,
-                  })
-                }
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 transition-colors"
-              >
-                <Send className="h-4 w-4" />
-                Solicitar este conteúdo
-              </button>
-            </div>
+            <p className="mt-6 text-xs text-slate-500">
+              Para pedir um título, utiliza o botão «Solicitar» dentro do player.
+            </p>
           </div>
         )}
       </section>

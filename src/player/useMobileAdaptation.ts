@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActiveSheet, GestureFeedback, HoldSeekState } from './types';
+import { ActiveSheet, GestureFeedback } from './types';
 
 interface UseMobileAdaptationOptions {
   controlsHideDelayMs: number;
@@ -28,10 +28,6 @@ export function isInteractiveControlTarget(
   );
 }
 
-const HOLD_ACTIVATION_MS = 260;
-const HOLD_TICK_MS = 160;
-const HOLD_STEP_SECONDS = 1.6;
-
 export function useMobileAdaptation({
   controlsHideDelayMs,
   enableGestures,
@@ -57,7 +53,6 @@ export function useMobileAdaptation({
   } | null>(null);
   const [gestureFeedback, setGestureFeedback] =
     useState<GestureFeedback | null>(null);
-  const [holdSeekState, setHoldSeekState] = useState<HoldSeekState | null>(null);
 
   const hideTimerRef = useRef<number | null>(null);
   const unlockTimerRef = useRef<number | null>(null);
@@ -65,15 +60,6 @@ export function useMobileAdaptation({
   const gestureTimerRef = useRef<number | null>(null);
   const lastTapRef = useRef<{ time: number; x: number } | null>(null);
   const singleTapTimerRef = useRef<number | null>(null);
-
-  const holdStartTimerRef = useRef<number | null>(null);
-  const holdIntervalRef = useRef<number | null>(null);
-  const holdTriggeredRef = useRef(false);
-  const holdAccumulatedRef = useRef(0);
-  const mouseHoldOriginRef = useRef<{ x: number; y: number } | null>(null);
-
-  const onSeekByRef = useRef(onSeekBy);
-  onSeekByRef.current = onSeekBy;
 
   const touchStartRef = useRef<{
     x: number;
@@ -90,18 +76,6 @@ export function useMobileAdaptation({
     }
   }, []);
 
-  const stopHoldAdvance = useCallback(() => {
-    if (holdStartTimerRef.current !== null) {
-      window.clearTimeout(holdStartTimerRef.current);
-      holdStartTimerRef.current = null;
-    }
-    if (holdIntervalRef.current !== null) {
-      window.clearInterval(holdIntervalRef.current);
-      holdIntervalRef.current = null;
-    }
-    setHoldSeekState(null);
-  }, []);
-
   const scheduleHideControls = useCallback(() => {
     clearHideTimer();
     if (isEmbedMode || activeSheet !== null || !isPlaying) {
@@ -116,39 +90,6 @@ export function useMobileAdaptation({
     setControlsVisible(true);
     scheduleHideControls();
   }, [scheduleHideControls]);
-
-  const beginHoldAdvanceTimer = useCallback(() => {
-    stopHoldAdvance();
-    holdTriggeredRef.current = false;
-    holdAccumulatedRef.current = 0;
-
-    holdStartTimerRef.current = window.setTimeout(() => {
-      holdStartTimerRef.current = null;
-      holdTriggeredRef.current = true;
-
-      if (singleTapTimerRef.current !== null) {
-        window.clearTimeout(singleTapTimerRef.current);
-        singleTapTimerRef.current = null;
-      }
-      lastTapRef.current = null;
-
-      onSeekByRef.current(HOLD_STEP_SECONDS);
-      holdAccumulatedRef.current = HOLD_STEP_SECONDS;
-      setHoldSeekState({
-        active: true,
-        secondsAdded: Math.round(holdAccumulatedRef.current),
-      });
-
-      holdIntervalRef.current = window.setInterval(() => {
-        onSeekByRef.current(HOLD_STEP_SECONDS);
-        holdAccumulatedRef.current += HOLD_STEP_SECONDS;
-        setHoldSeekState({
-          active: true,
-          secondsAdded: Math.max(1, Math.round(holdAccumulatedRef.current)),
-        });
-      }, HOLD_TICK_MS);
-    }, HOLD_ACTIVATION_MS);
-  }, [stopHoldAdvance]);
 
   useEffect(() => {
     if (!isPlaying || activeSheet !== null || isEmbedMode) {
@@ -169,13 +110,12 @@ export function useMobileAdaptation({
   useEffect(() => {
     return () => {
       clearHideTimer();
-      stopHoldAdvance();
       if (unlockTimerRef.current) window.clearTimeout(unlockTimerRef.current);
       if (seekTimerRef.current) window.clearTimeout(seekTimerRef.current);
       if (gestureTimerRef.current) window.clearTimeout(gestureTimerRef.current);
       if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
     };
-  }, [clearHideTimer, stopHoldAdvance]);
+  }, [clearHideTimer]);
 
   const revealUnlockButton = useCallback(() => {
     setShowUnlockPrompt(true);
@@ -191,7 +131,7 @@ export function useMobileAdaptation({
       if (seekTimerRef.current) window.clearTimeout(seekTimerRef.current);
       seekTimerRef.current = window.setTimeout(() => {
         setSeekFeedback(null);
-      }, 950);
+      }, 650);
     },
     []
   );
@@ -235,11 +175,8 @@ export function useMobileAdaptation({
         startVal: side === 'left' ? brightness : volume,
         moved: false,
       };
-
-      beginHoldAdvanceTimer();
     },
     [
-      beginHoldAdvanceTimer,
       brightness,
       enableGestures,
       isCssRotatedLandscape,
@@ -259,20 +196,6 @@ export function useMobileAdaptation({
       const touch = e.touches[0];
       const rawDx = touch.clientX - start.x;
       const rawDy = start.y - touch.clientY;
-
-      // If user moves finger significantly before hold triggers, cancel hold-to-advance so swipe gestures stay crisp
-      if (!holdTriggeredRef.current && Math.hypot(rawDx, rawDy) > 12) {
-        if (holdStartTimerRef.current !== null) {
-          window.clearTimeout(holdStartTimerRef.current);
-          holdStartTimerRef.current = null;
-        }
-      }
-
-      // While user is holding and advancing continuously, ignore minor jitter
-      if (holdTriggeredRef.current) {
-        return;
-      }
-
       // When rotated 90deg clockwise, player-vertical upward swipe corresponds to moving left-to-right on screen
       const dx = isCssRotatedLandscape ? touch.clientY - start.y : rawDx;
       const dy = isCssRotatedLandscape ? touch.clientX - start.x : rawDy;
@@ -311,22 +234,12 @@ export function useMobileAdaptation({
 
   const handleSurfaceTouchEnd = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
-      stopHoldAdvance();
-
       if (isInteractiveControlTarget(e.target)) {
         touchStartRef.current = null;
-        holdTriggeredRef.current = false;
         return;
       }
-
       const start = touchStartRef.current;
       touchStartRef.current = null;
-
-      if (holdTriggeredRef.current) {
-        holdTriggeredRef.current = false;
-        scheduleHideControls();
-        return;
-      }
 
       if (isLocked) return;
       if (start?.moved) {
@@ -388,47 +301,15 @@ export function useMobileAdaptation({
       scheduleHideControls,
       seekStepSeconds,
       showControls,
-      stopHoldAdvance,
       triggerSeekIndicator,
     ]
   );
-
-  const handleSurfaceTouchCancel = useCallback(() => {
-    stopHoldAdvance();
-    touchStartRef.current = null;
-    holdTriggeredRef.current = false;
-  }, [stopHoldAdvance]);
-
-  const handleSurfaceMouseDown = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      if (isTouchDevice || e.button !== 0) return;
-      if (isInteractiveControlTarget(e.target)) return;
-      if (isLocked || !enableGestures) return;
-      mouseHoldOriginRef.current = { x: e.clientX, y: e.clientY };
-      beginHoldAdvanceTimer();
-    },
-    [beginHoldAdvanceTimer, enableGestures, isLocked, isTouchDevice]
-  );
-
-  const handleSurfaceMouseUp = useCallback(() => {
-    stopHoldAdvance();
-    mouseHoldOriginRef.current = null;
-  }, [stopHoldAdvance]);
-
-  const handleSurfaceMouseLeave = useCallback(() => {
-    stopHoldAdvance();
-    mouseHoldOriginRef.current = null;
-  }, [stopHoldAdvance]);
 
   const handleSurfaceMouseClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       // On touch devices, touch handlers already manage tap behavior cleanly
       if (isTouchDevice) return;
       if (isInteractiveControlTarget(e.target)) return;
-      if (holdTriggeredRef.current) {
-        holdTriggeredRef.current = false;
-        return;
-      }
       if (isLocked) {
         revealUnlockButton();
         return;
@@ -450,24 +331,10 @@ export function useMobileAdaptation({
     ]
   );
 
-  const handleSurfaceMouseMove = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      if (isTouchDevice || isLocked) return;
-      const origin = mouseHoldOriginRef.current;
-      if (
-        origin &&
-        !holdTriggeredRef.current &&
-        Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 16
-      ) {
-        if (holdStartTimerRef.current !== null) {
-          window.clearTimeout(holdStartTimerRef.current);
-          holdStartTimerRef.current = null;
-        }
-      }
-      showControls();
-    },
-    [isLocked, isTouchDevice, showControls]
-  );
+  const handleSurfaceMouseMove = useCallback(() => {
+    if (isTouchDevice || isLocked) return;
+    showControls();
+  }, [isLocked, isTouchDevice, showControls]);
 
   return {
     controlsVisible,
@@ -484,14 +351,9 @@ export function useMobileAdaptation({
     revealUnlockButton,
     seekFeedback,
     gestureFeedback,
-    holdSeekState,
     handleSurfaceTouchStart,
     handleSurfaceTouchMove,
     handleSurfaceTouchEnd,
-    handleSurfaceTouchCancel,
-    handleSurfaceMouseDown,
-    handleSurfaceMouseUp,
-    handleSurfaceMouseLeave,
     handleSurfaceMouseClick,
     handleSurfaceMouseMove,
   };

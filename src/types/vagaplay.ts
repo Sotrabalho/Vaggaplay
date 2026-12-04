@@ -156,8 +156,6 @@ export interface Advertisement {
   updatedAt?: string;
 }
 
-export type PlayerSkinId = 'vagaplay' | 'cinema-hybrid';
-
 export interface SystemSettingsState {
   downloads: {
     globalEnabled: boolean;
@@ -172,11 +170,8 @@ export interface SystemSettingsState {
     maxFileSizeMb: number;
     allowedFormats: string[];
   };
-  player?: {
-    activeSkin: PlayerSkinId;
-  };
+  tmdbConfigured: boolean;
   ads?: {
     playerAdCooldownSeconds: number;
   };
-  tmdbConfigured: boolean;
 }

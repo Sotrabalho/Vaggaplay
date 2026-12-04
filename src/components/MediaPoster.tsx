@@ -37,9 +37,9 @@ export const MediaPoster: React.FC<MediaPosterProps> = ({
     <img
       src={src}
       alt={alt}
+      referrerPolicy="no-referrer"
       loading="lazy"
       decoding="async"
-      referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={className}
     />

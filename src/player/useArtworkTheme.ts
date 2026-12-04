@@ -9,14 +9,17 @@ export interface ArtworkTheme {
   accentRgb: string;
 }
 
-const DEFAULT_THEME: ArtworkTheme = {
-  accent: '#3B82F6',
-  accentHover: '#60A5FA',
-  accentGlow: 'rgba(59, 130, 246, 0.45)',
-  accentBg: 'rgba(59, 130, 246, 0.15)',
-  accentBorder: 'rgba(59, 130, 246, 0.35)',
-  accentRgb: '59, 130, 246',
+// Identidade VagaPlay: preto + vermelho em todo o player.
+const BRAND_THEME: ArtworkTheme = {
+  accent: '#EF4444',
+  accentHover: '#DC2626',
+  accentGlow: 'rgba(239, 68, 68, 0.5)',
+  accentBg: 'rgba(239, 68, 68, 0.16)',
+  accentBorder: 'rgba(239, 68, 68, 0.38)',
+  accentRgb: '239, 68, 68',
 };
+
+const DEFAULT_THEME: ArtworkTheme = BRAND_THEME;
 
 const themeCache = new Map<string, ArtworkTheme>();
 
@@ -88,33 +91,13 @@ function toHex(val: number): string {
   return hex.length === 1 ? `0${hex}` : hex;
 }
 
-function buildThemeFromHsl(h: number, s: number): ArtworkTheme {
-  const saturated = Math.max(70, Math.min(95, s));
-  const mainRgb = hslToRgb(h, saturated, 58);
-  const hoverRgb = hslToRgb(h, saturated, 68);
-
-  const accent = `#${toHex(mainRgb.r)}${toHex(mainRgb.g)}${toHex(mainRgb.b)}`;
-  const accentHover = `#${toHex(hoverRgb.r)}${toHex(hoverRgb.g)}${toHex(hoverRgb.b)}`;
-  const accentRgb = `${mainRgb.r}, ${mainRgb.g}, ${mainRgb.b}`;
-
-  return {
-    accent,
-    accentHover,
-    accentGlow: `rgba(${accentRgb}, 0.5)`,
-    accentBg: `rgba(${accentRgb}, 0.16)`,
-    accentBorder: `rgba(${accentRgb}, 0.38)`,
-    accentRgb,
-  };
+function buildThemeFromHsl(_h: number, _s: number): ArtworkTheme {
+  // Mantemos a identidade da marca; antes a cor vinha da capa do filme.
+  return BRAND_THEME;
 }
 
-function hashStringToTheme(str: string): ArtworkTheme {
-  let hash = 0;
-  for (let i = 0; i < str.length; i += 1) {
-    hash = (hash << 5) - hash + str.charCodeAt(i);
-    hash |= 0;
-  }
-  const h = Math.abs(hash) % 360;
-  return buildThemeFromHsl(h, 85);
+function hashStringToTheme(_str: string): ArtworkTheme {
+  return BRAND_THEME;
 }
 
 export function useArtworkTheme(

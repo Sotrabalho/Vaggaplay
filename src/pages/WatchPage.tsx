@@ -5,14 +5,28 @@ import {
   Check,
   Code2,
   Download,
+  Film,
   Loader2,
   Play,
   Send,
 } from 'lucide-react';
-import { Episode, MediaItem, PlayerSkinId, Season, VideoSource } from '../types/vagaplay';
+import { Episode, MediaItem, Season, VideoSource } from '../types/vagaplay';
+import { AdSlot } from '../components/AdSlot';
 import { RequestPrefill } from '../components/RequestModal';
 import { VagaPlay } from '../player/VagaPlay';
-import { VagaPlayerCinemaHybrid } from '../cinema-player/VagaPlayerCinemaHybrid';
+import { proxiedImage } from '../lib/imageProxy';
+
+const GENERIC_EPISODE_TITLE = /^(?:epis[oó]dio|episode|ep)\s*\.?\s*\d+$/i;
+
+function episodeLabel(episode: Episode): string {
+  const title = (episode.title || '').trim();
+  if (!title || GENERIC_EPISODE_TITLE.test(title)) {
+    // The season is already shown by the season selector, so the list only
+    // needs the episode number (or the real episode title when we have one).
+    return `Episódio ${episode.episodeNumber}`;
+  }
+  return title;
+}
 
 interface WatchPageProps {
   mediaIdOrSlug: string | number;
@@ -36,7 +50,6 @@ export const WatchPage: React.FC<WatchPageProps> = ({
   const [episodesList, setEpisodesList] = useState<Episode[]>([]);
   const [sourcesList, setSourcesList] = useState<VideoSource[]>([]);
   const [globalDownloadsEnabled, setGlobalDownloadsEnabled] = useState(false);
-  const [activePlayerSkin, setActivePlayerSkin] = useState<PlayerSkinId>('vagaplay');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -46,7 +59,6 @@ export const WatchPage: React.FC<WatchPageProps> = ({
   const [downloadLoading, setDownloadLoading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [copiedEmbed, setCopiedEmbed] = useState(false);
-  const [cinemaMode, setCinemaMode] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -128,11 +140,6 @@ export const WatchPage: React.FC<WatchPageProps> = ({
         setEpisodesList(eList);
         setSourcesList(srcList);
         setGlobalDownloadsEnabled(Boolean(data.globalDownloadsEnabled));
-        setActivePlayerSkin(
-          data.activePlayerSkin === 'cinema-hybrid'
-            ? 'cinema-hybrid'
-            : 'vagaplay'
-        );
 
         if (initialEpisodeId && eList.some((e) => e.id === initialEpisodeId)) {
           const targetEp = eList.find((e) => e.id === initialEpisodeId)!;
@@ -184,6 +191,18 @@ export const WatchPage: React.FC<WatchPageProps> = ({
     return orderedEpisodes.filter((ep) => ep.seasonNumber === selectedSeasonNum);
   }, [orderedEpisodes, selectedSeasonNum]);
 
+  // Provider imports often reuse the series cover as every episode thumbnail.
+  // Count how many times each image appears so the list only renders a real
+  // still when it belongs to that specific episode.
+  const seasonThumbCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const ep of seasonEpisodes) {
+      const thumb = (ep.thumbnailUrl || '').trim();
+      if (thumb) counts.set(thumb, (counts.get(thumb) || 0) + 1);
+    }
+    return counts;
+  }, [seasonEpisodes]);
+
   const activeEpisode = useMemo(() => {
     if (!selectedEpisodeId) return null;
     return orderedEpisodes.find((e) => e.id === selectedEpisodeId) || null;
@@ -219,15 +238,6 @@ export const WatchPage: React.FC<WatchPageProps> = ({
     return seasonsList.find((s) => s.seasonNumber === selectedSeasonNum) || null;
   }, [seasonsList, selectedSeasonNum]);
 
-  const isDynamicSeriesSource = (s: VideoSource) => {
-    const u = (s.url || '').trim();
-    if (!u) return false;
-    if (u.includes('{episode}') || u.includes('{ep}')) return true;
-    // Season/series container URL without a specific trailing /{epNum}
-    if (/\/detail\/drama\//i.test(u) && !/\/\d+\/?$/.test(u)) return true;
-    return false;
-  };
-
   const availableSources = useMemo(() => {
     if (!item) return [];
     if (item.mediaType === 'movie') {
@@ -241,21 +251,18 @@ export const WatchPage: React.FC<WatchPageProps> = ({
       return epSources;
     }
     const seasonSources = sourcesList.filter(
-      (s) =>
-        s.episodeId === null &&
-        s.seasonId === activeEpisode.seasonId &&
-        isDynamicSeriesSource(s)
+      (s) => s.episodeId === null && s.seasonId === activeEpisode.seasonId
     );
     if (seasonSources.length > 0) {
       return seasonSources;
     }
-    const globalDynamicSources = sourcesList.filter(
-      (s) => s.episodeId === null && s.seasonId === null && isDynamicSeriesSource(s)
+    const globalSeriesSources = sourcesList.filter(
+      (s) => s.episodeId === null && s.seasonId === null
     );
-    if (globalDynamicSources.length > 0) {
-      return globalDynamicSources;
+    if (globalSeriesSources.length > 0) {
+      return globalSeriesSources;
     }
-    return [];
+    return sourcesList.filter((s) => s.episodeId === null);
   }, [item, sourcesList, activeEpisode]);
 
   useEffect(() => {
@@ -435,7 +442,7 @@ export const WatchPage: React.FC<WatchPageProps> = ({
                 const origin =
                   window.location.origin.includes('run.app') ||
                   window.location.origin.includes('localhost')
-                    ? 'https://vagaplay.stream'
+                    ? 'https://vagaplay.netlify.app'
                     : window.location.origin;
                 const fullUrl = `${origin}${embedPath}`;
                 const snippet = `<iframe src="${fullUrl}" width="100%" height="100%" allowfullscreen allow="autoplay; encrypted-media; picture-in-picture"></iframe>`;
@@ -468,124 +475,58 @@ export const WatchPage: React.FC<WatchPageProps> = ({
         )}
       </div>
 
-      {/* Main Player (VagaPlay or VagaPlayer Cinema Hybrid when enabled by Admin) */}
-      <div
-        className={
-          activePlayerSkin === 'cinema-hybrid' && cinemaMode
-            ? '-mx-3 sm:-mx-6 lg:-mx-8 bg-[#050608] border-y border-white/[0.08] px-2 sm:px-6 lg:px-10 py-3 sm:py-5 transition-all duration-300'
-            : ''
+      {/* Main Cinema Player (VagaPlay) */}
+      <VagaPlay
+        title={item.title}
+        autoplay={true}
+        subtitle={
+          activeEpisode
+            ? GENERIC_EPISODE_TITLE.test((activeEpisode.title || '').trim()) ||
+              !activeEpisode.title
+              ? `Temporada ${activeEpisode.seasonNumber} · Episódio ${activeEpisode.episodeNumber}`
+              : `T${activeEpisode.seasonNumber} · E${activeEpisode.episodeNumber} — ${activeEpisode.title}`
+            : item.originalTitle || undefined
         }
-      >
-        <div
-          className={
-            activePlayerSkin === 'cinema-hybrid' && cinemaMode
-              ? 'mx-auto max-w-[1440px]'
-              : ''
-          }
-        >
-          {activePlayerSkin === 'cinema-hybrid' ? (
-            <VagaPlayerCinemaHybrid
-              title={item.title}
-              autoplay={true}
-              cinemaMode={cinemaMode}
-              onToggleCinemaMode={() => setCinemaMode((prev) => !prev)}
-              subtitle={
-                activeEpisode
-                  ? `Episódio ${activeEpisode.episodeNumber} · Temporada ${activeEpisode.seasonNumber}${
-                      activeEpisode.title ? ` — ${activeEpisode.title}` : ''
-                    }`
-                  : item.originalTitle || undefined
+        synopsis={activeEpisode?.synopsis || item.synopsis || undefined}
+        posterUrl={activeEpisode?.thumbnailUrl || item.backdropUrl || item.posterUrl}
+        sources={availableSources}
+        selectedSourceId={selectedSourceId}
+        onSelectSource={(src) => setSelectedSourceId(src.id)}
+        onBack={onBack}
+        episodes={orderedEpisodes}
+        seasons={seasonsList}
+        currentEpisodeId={activeEpisode?.id || null}
+        onSelectEpisode={handleSelectEpisodeById}
+        onPrevEpisode={handlePrevEpisode}
+        onNextEpisode={handleNextEpisode}
+        hasPrevEpisode={hasPrevEpisode}
+        hasNextEpisode={hasNextEpisode}
+        episodeContext={
+          activeEpisode
+            ? {
+                seasonNumber: activeEpisode.seasonNumber,
+                episodeNumber: activeEpisode.episodeNumber,
               }
-              posterUrl={
-                activeEpisode?.thumbnailUrl || item.backdropUrl || item.posterUrl
-              }
-              sources={availableSources}
-              selectedSourceId={selectedSourceId}
-              onSelectSource={(src) => setSelectedSourceId(src.id)}
-              onBack={onBack}
-              episodes={orderedEpisodes}
-              seasons={seasonsList}
-              currentEpisodeId={activeEpisode?.id || null}
-              onPrevEpisode={handlePrevEpisode}
-              onNextEpisode={handleNextEpisode}
-              hasPrevEpisode={hasPrevEpisode}
-              hasNextEpisode={hasNextEpisode}
-              episodeContext={
-                activeEpisode
-                  ? {
-                      seasonNumber: activeEpisode.seasonNumber,
-                      episodeNumber: activeEpisode.episodeNumber,
-                    }
-                  : null
-              }
-              onRequestContent={
-                onOpenRequest
-                  ? () =>
-                      onOpenRequest({
-                        title: item.title,
-                        mediaType: item.mediaType,
-                        releaseYear: item.releaseYear,
-                        tmdbId: item.tmdbId,
-                        imdbId: item.imdbId,
-                        seasonNumber: activeEpisode?.seasonNumber || null,
-                        episodeNumber: activeEpisode?.episodeNumber || null,
-                      })
-                  : undefined
-              }
-            />
-          ) : (
-            <VagaPlay
-              title={item.title}
-              autoplay={true}
-              subtitle={
-                activeEpisode
-                  ? `Episódio ${activeEpisode.episodeNumber} · Temporada ${activeEpisode.seasonNumber}${
-                      activeEpisode.title ? ` — ${activeEpisode.title}` : ''
-                    }`
-                  : item.originalTitle || undefined
-              }
-              synopsis={activeEpisode?.synopsis || item.synopsis || undefined}
-              posterUrl={
-                activeEpisode?.thumbnailUrl || item.backdropUrl || item.posterUrl
-              }
-              sources={availableSources}
-              selectedSourceId={selectedSourceId}
-              onSelectSource={(src) => setSelectedSourceId(src.id)}
-              onBack={onBack}
-              episodes={orderedEpisodes}
-              seasons={seasonsList}
-              currentEpisodeId={activeEpisode?.id || null}
-              onSelectEpisode={handleSelectEpisodeById}
-              onPrevEpisode={handlePrevEpisode}
-              onNextEpisode={handleNextEpisode}
-              hasPrevEpisode={hasPrevEpisode}
-              hasNextEpisode={hasNextEpisode}
-              episodeContext={
-                activeEpisode
-                  ? {
-                      seasonNumber: activeEpisode.seasonNumber,
-                      episodeNumber: activeEpisode.episodeNumber,
-                    }
-                  : null
-              }
-              onRequestContent={
-                onOpenRequest
-                  ? () =>
-                      onOpenRequest({
-                        title: item.title,
-                        mediaType: item.mediaType,
-                        releaseYear: item.releaseYear,
-                        tmdbId: item.tmdbId,
-                        imdbId: item.imdbId,
-                        seasonNumber: activeEpisode?.seasonNumber || null,
-                        episodeNumber: activeEpisode?.episodeNumber || null,
-                      })
-                  : undefined
-              }
-            />
-          )}
-        </div>
-      </div>
+            : null
+        }
+        onRequestContent={
+          onOpenRequest
+            ? () =>
+                onOpenRequest({
+                  title: item.title,
+                  mediaType: item.mediaType,
+                  releaseYear: item.releaseYear,
+                  tmdbId: item.tmdbId,
+                  imdbId: item.imdbId,
+                  seasonNumber: activeEpisode?.seasonNumber || null,
+                  episodeNumber: activeEpisode?.episodeNumber || null,
+                })
+            : undefined
+        }
+      />
+
+      {/* Watch-only Advertisement Slot */}
+      <AdSlot placement="watch_only" />
 
       {/* Content Details + Season & Episode Navigation */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 pt-1">
@@ -619,16 +560,23 @@ export const WatchPage: React.FC<WatchPageProps> = ({
                   ? 'Anime'
                   : 'Série'}
             </span>
+            {item.tmdbId && (
+              <span
+                className="rounded-md border border-red-500/30 bg-red-600/15 px-2 py-0.5 text-[11px] font-semibold text-red-300"
+                title="ID TMDB — usa no embed: /filme/{id} ou /serie/{id}/{temporada}/{episodio}"
+              >
+                TMDB {item.tmdbId}
+              </span>
+            )}
+            {item.imdbId && (
+              <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] font-medium text-slate-300" title="ID IMDb">
+                IMDb {item.imdbId}
+              </span>
+            )}
             {item.releaseYear && (
               <>
                 <span aria-hidden="true">·</span>
                 <span className="font-medium text-slate-300">{item.releaseYear}</span>
-              </>
-            )}
-            {item.language && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="font-medium text-slate-300">{item.language}</span>
               </>
             )}
           </div>
@@ -708,78 +656,65 @@ export const WatchPage: React.FC<WatchPageProps> = ({
               <div className="divide-y divide-white/[0.06] rounded-2xl border border-white/[0.08] bg-[#111520] overflow-hidden">
                 {seasonEpisodes.map((ep) => {
                   const isCurrent = ep.id === activeEpisode?.id;
-                  const epSourceCount = sourcesList.filter(
-                    (s) =>
-                      s.episodeId === ep.id ||
-                      (s.episodeId === null &&
-                        (s.seasonId === ep.seasonId || s.seasonId === null) &&
-                        isDynamicSeriesSource(s))
-                  ).length;
-                  const epCover =
-                    ep.thumbnailUrl ||
-                    activeSeason?.posterUrl ||
-                    item.backdropUrl ||
-                    item.posterUrl;
-                  const cleanSynopsis =
-                    ep.synopsis &&
-                    !/adicionado via (lote|motor)|leitor inteligente vagaplay/i.test(
-                      ep.synopsis
-                    )
-                      ? ep.synopsis
-                      : '';
+                  const ownThumb = (ep.thumbnailUrl || '').trim();
+                  const hasDistinctThumb =
+                    Boolean(ownThumb) && (seasonThumbCounts.get(ownThumb) || 0) === 1;
+                  // Always show an image: the episode's own still first, then the
+                  // series poster as a last resort (proxied so it never 403s).
+                  const displayThumb =
+                    ownThumb || (item.backdropUrl || item.posterUrl || '').trim();
+
                   return (
                     <button
                       key={ep.id}
                       type="button"
                       onClick={() => setSelectedEpisodeId(ep.id)}
-                      className={`group flex w-full items-center justify-between gap-3 sm:gap-4 px-3.5 sm:px-4 py-3 text-left transition-colors ${
+                      className={`flex w-full items-center justify-between gap-3 sm:gap-4 px-3.5 sm:px-4 py-3.5 text-left transition-colors ${
                         isCurrent ? 'bg-blue-600/15' : 'hover:bg-white/[0.03]'
                       }`}
                     >
                       <div className="flex items-center gap-3 sm:gap-3.5 min-w-0">
-                        <div className="relative h-14 w-24 sm:h-16 sm:w-28 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#090B10]">
-                          {epCover ? (
+                        <div
+                          className="relative h-12 w-20 shrink-0 overflow-hidden rounded-lg border border-white/10"
+                          style={{
+                            background: `linear-gradient(135deg, hsl(${(ep.episodeNumber * 37) % 360} 65% 32%), #0b0d11)`,
+                          }}
+                        >
+                          {displayThumb ? (
                             <img
-                              src={epCover}
-                              alt={ep.title || `Episódio ${ep.episodeNumber}`}
+                              src={proxiedImage(displayThumb)}
+                              alt={episodeLabel(ep)}
+                              referrerPolicy="no-referrer"
+                              className={`h-full w-full object-cover ${hasDistinctThumb ? '' : 'opacity-70'}`}
                               loading="lazy"
                               decoding="async"
-                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                              onError={(event) => {
+                                event.currentTarget.style.visibility = 'hidden';
+                              }}
                             />
                           ) : (
-                            <div className="flex h-full w-full items-center justify-center bg-white/5 text-xs font-mono text-slate-400">
-                              E{String(ep.episodeNumber).padStart(2, '0')}
-                            </div>
+                            <Film className="absolute inset-0 m-auto h-5 w-5 text-white/20" />
                           )}
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-black/25" />
-                          <span
-                            className={`absolute bottom-1 left-1 rounded px-1.5 py-0.5 text-[10px] font-mono font-bold tabular-nums ${
-                              isCurrent
-                                ? 'bg-blue-600 text-white'
-                                : 'bg-black/80 text-slate-100'
-                            }`}
-                          >
-                            E{String(ep.episodeNumber).padStart(2, '0')}
+                          <span className="absolute bottom-0 right-0 rounded-tl-md bg-black/75 px-1.5 text-[10px] font-bold tabular-nums text-white">
+                            {ep.episodeNumber}
                           </span>
                         </div>
-
                         <div className="min-w-0">
                           <p
-                            className={`text-sm font-semibold truncate ${
+                            className={`text-sm font-medium truncate ${
                               isCurrent ? 'text-blue-300' : 'text-white'
                             }`}
                           >
-                            {ep.title &&
-                            !/^(?:epis[oó]dio|ep\.?)\s*\d+$/i.test(ep.title.trim())
-                              ? `${ep.episodeNumber}. ${ep.title}`
-                              : `Episódio ${ep.episodeNumber}`}
+                            {episodeLabel(ep)}
                           </p>
-                          <p className="text-xs text-slate-400 line-clamp-2 mt-0.5 leading-snug">
-                            {cleanSynopsis ||
-                              (epSourceCount > 0
-                                ? `Temporada ${ep.seasonNumber} · Episódio ${ep.episodeNumber}`
-                                : `Temporada ${ep.seasonNumber} · Em breve`)}
-                          </p>
+                          {ep.synopsis &&
+                            !/adicionado via (lote|motor)|leitor inteligente vagaplay/i.test(
+                              ep.synopsis
+                            ) && (
+                              <p className="text-xs text-slate-400 truncate mt-0.5">
+                                {ep.synopsis}
+                              </p>
+                            )}
                         </div>
                       </div>
                       <Play

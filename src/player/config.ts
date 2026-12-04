@@ -9,6 +9,7 @@ export const DEFAULT_PLAYER_CONFIG: PlayerConfiguration = {
   defaultVolume: 0.9,
   enableGestures: true,
   enableKeyboardShortcuts: true,
+  minimal: false,
 };
 
 export function detectCapabilities(

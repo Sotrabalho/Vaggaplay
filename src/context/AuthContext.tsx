@@ -38,14 +38,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [dbUser, setDbUser] = useState<DbUserProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
-  // Strictly held in memory (never localStorage or sessionStorage)
+  // Sessão de admin persistente até o próprio admin terminar.
   const adminTokenRef = useRef<string | null>(null);
+
+  const ADMIN_TOKEN_KEY = 'vp-admin-token';
+  const ADMIN_USER_KEY = 'vp-admin-user';
+
+  const persistAdmin = (token: string | null, user: DbUserProfile | null) => {
+    adminTokenRef.current = token;
+    try {
+      if (token) localStorage.setItem(ADMIN_TOKEN_KEY, token); else localStorage.removeItem(ADMIN_TOKEN_KEY);
+      if (user) localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(user)); else localStorage.removeItem(ADMIN_USER_KEY);
+    } catch { /* ignore */ }
+  };
 
   const syncUserWithBackend = useCallback(async (user: User | null) => {
     if (!user) {
-      if (!adminTokenRef.current) {
-        setDbUser(null);
-      }
+      // Não deslogar admin por falta de Firebase; sessão de admin persiste.
+      if (!adminTokenRef.current) setDbUser(null);
       return;
     }
     try {
@@ -68,6 +78,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    // Restaurar sessão de admin persistente
+    try {
+      const t = localStorage.getItem(ADMIN_TOKEN_KEY);
+      const u = localStorage.getItem(ADMIN_USER_KEY);
+      if (t) adminTokenRef.current = t;
+      if (t && u) {
+        const parsed = JSON.parse(u) as DbUserProfile;
+        setDbUser(parsed);
+      }
+    } catch { /* ignore */ }
+
     getRedirectResult(auth)
       .then((res) => {
         if (res?.user) {
@@ -136,6 +157,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         adminTokenRef.current = data.token;
         setDbUser(data.user);
+        persistAdmin(data.token, data.user);
         return { ok: true };
       } catch {
         const msg = 'Erro de ligação ao autenticar.';
@@ -163,6 +185,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         adminTokenRef.current = data.token;
         setDbUser(data.user);
+        persistAdmin(data.token, data.user);
         return { ok: true };
       } catch {
         const msg = 'Erro de ligação ao configurar acesso.';
@@ -175,6 +198,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async () => {
     adminTokenRef.current = null;
+    persistAdmin(null, null);
     if (auth.currentUser) {
       await fbSignOut(auth);
     }
@@ -187,11 +211,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return adminTokenRef.current;
     }
     if (auth.currentUser) {
-      try {
-        return await auth.currentUser.getIdToken();
-      } catch {
-        return null;
-      }
+      return await auth.currentUser.getIdToken();
     }
     return null;
   }, []);
@@ -203,24 +223,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (token) {
         headers.set('Authorization', `Bearer ${token}`);
       }
-      const method = (init.method || 'GET').toUpperCase();
-      let resp: Response;
-      try {
-        resp = await fetch(input, { ...init, headers });
-      } catch (err) {
-        if (method === 'GET' || method === 'HEAD') {
-          await new Promise((r) => setTimeout(r, 450));
-          resp = await fetch(input, { ...init, headers });
-        } else {
-          throw err;
-        }
-      }
+      const resp = await fetch(input, { ...init, headers });
       const urlStr = typeof input === 'string' ? input : input.toString();
       if (resp.status === 401 && urlStr.includes('/api/admin/')) {
-        adminTokenRef.current = null;
-        if (!auth.currentUser) {
-          setDbUser(null);
-        }
+        // Não deslogar à força; só a sessão persistente + 'Sair' termina.
         setAuthError('Sessão administrativa expirada. Entre novamente para continuar.');
       }
       return resp;

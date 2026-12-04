@@ -22,6 +22,8 @@ export interface PlayerConfiguration {
   defaultVolume: number;
   enableGestures: boolean;
   enableKeyboardShortcuts: boolean;
+  /** Layout "Minimal": poucos controlos, barra fina, volume a funcionar. */
+  minimal?: boolean;
 }
 
 export interface BrowserCapabilities {
@@ -64,11 +66,6 @@ export interface GestureFeedback {
   value: number;
 }
 
-export interface HoldSeekState {
-  active: boolean;
-  secondsAdded: number;
-}
-
 export interface MediaPlaybackState {
   status: PlaybackStatus;
   currentTime: number;
@@ -86,56 +83,6 @@ export interface MediaPlaybackState {
   currentAudioTrack: number;
   activeSubtitleIdx: number;
   errorMessage: string | null;
-}
-
-export interface EmbedControlBarProps {
-  title: string;
-  subtitle?: string;
-  compactEmbed?: boolean;
-  detectedResolution?: string;
-  onBack?: () => void;
-  hasEpisodes: boolean;
-  hasPrevEpisode: boolean;
-  hasNextEpisode: boolean;
-  onPrevEpisode: () => void;
-  onNextEpisode: () => void;
-  isFullscreen: boolean;
-  onToggleFullscreen: () => void;
-}
-
-export interface VideoControlsOverlayProps {
-  title: string;
-  subtitle?: string;
-  compactEmbed?: boolean;
-  controlsVisible: boolean;
-  isLocked: boolean;
-  showUnlockPrompt: boolean;
-  isCssRotatedLandscape?: boolean;
-  mediaState: MediaPlaybackState;
-  capabilities: BrowserCapabilities;
-  sources: VideoSource[];
-  activeSourceId: number | null;
-  hasEpisodes: boolean;
-  hasPrevEpisode: boolean;
-  hasNextEpisode: boolean;
-  isFullscreen: boolean;
-  autoMutedByBrowser: boolean;
-  seekStepSeconds: number;
-  onBack?: () => void;
-  onTogglePlay: () => void;
-  onSeekTo: (sec: number) => void;
-  onSeekBy: (delta: number) => void;
-  onSelectQuality: (levelIndex: number) => void;
-  onSelectSource: (source: VideoSource) => void;
-  onVolumeChange: (vol: number) => void;
-  onToggleMute: () => void;
-  onUnmuteAutoplay: () => void;
-  onPrevEpisode: () => void;
-  onNextEpisode: () => void;
-  onToggleLock: () => void;
-  onTogglePip: () => void;
-  onPromptCast: () => void;
-  onToggleFullscreen: () => void;
 }
 
 export interface VagaPlayProps {
@@ -158,7 +105,6 @@ export interface VagaPlayProps {
   hasNextEpisode?: boolean;
   autoplay?: boolean;
   compactEmbed?: boolean;
-  disableAds?: boolean;
   episodeContext?: { seasonNumber: number; episodeNumber: number } | null;
   config?: Partial<PlayerConfiguration>;
 }

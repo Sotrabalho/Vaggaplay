@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React from 'react';
 import {
   ArrowLeft,
   Cast,
+  ListVideo,
   Loader2,
   Lock,
   Maximize,
@@ -19,22 +20,45 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { formatClock } from '../config';
-import { EmbedControlBarProps, VideoControlsOverlayProps } from '../types';
-import { QualitySelectorMenu } from './QualitySelectorMenu';
+import { QualitySelector } from './QualitySelector';
+import {
+  ActiveSheet,
+  BrowserCapabilities,
+  MediaPlaybackState,
+} from '../types';
+
+interface EmbedControlBarProps {
+  title: string;
+  subtitle?: string;
+  compactEmbed?: boolean;
+  detectedResolution?: string;
+  onBack?: () => void;
+  hasEpisodes: boolean;
+  hasPrevEpisode: boolean;
+  hasNextEpisode: boolean;
+  onPrevEpisode: () => void;
+  onNextEpisode: () => void;
+  onOpenSheet: (sheet: Exclude<ActiveSheet, null>) => void;
+  isFullscreen: boolean;
+  onToggleFullscreen: () => void;
+  onToggleRotate?: () => void;
+}
 
 export const EmbedControlBar: React.FC<EmbedControlBarProps> = ({
   title,
   subtitle,
   compactEmbed,
-  detectedResolution = 'Auto',
+  detectedResolution = '1080p',
   onBack,
   hasEpisodes,
   hasPrevEpisode,
   hasNextEpisode,
   onPrevEpisode,
   onNextEpisode,
+  onOpenSheet,
   isFullscreen,
   onToggleFullscreen,
+  onToggleRotate,
 }) => {
   return (
     <div
@@ -64,13 +88,20 @@ export const EmbedControlBar: React.FC<EmbedControlBarProps> = ({
       </div>
 
       <div className="flex flex-wrap items-center gap-2 shrink-0">
-        <span className="text-[11px] sm:text-xs font-medium text-slate-300 tabular-nums px-2">
-          {detectedResolution
-            ? detectedResolution.startsWith('Auto')
-              ? detectedResolution
-              : `Auto · ${detectedResolution}`
-            : 'Auto'}
-        </span>
+        {/* Adaptive Quality Badge */}
+        <div
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-white/15 bg-white/5 text-xs font-semibold text-white/90 backdrop-blur-md select-none"
+          title="Qualidade adaptativa automática"
+        >
+          <span className="h-2 w-2 rounded-full bg-[var(--vp-accent,#3b82f6)] shadow-[0_0_8px_var(--vp-accent,#3b82f6)] animate-pulse" />
+          <span className="text-[11px] sm:text-xs font-medium tracking-wide">
+            {detectedResolution
+              ? detectedResolution.startsWith('Auto')
+                ? detectedResolution
+                : `Auto · ${detectedResolution}`
+              : 'Auto'}
+          </span>
+        </div>
 
         {hasEpisodes && (
           <>
@@ -80,7 +111,7 @@ export const EmbedControlBar: React.FC<EmbedControlBarProps> = ({
               disabled={!hasPrevEpisode}
               onClick={onPrevEpisode}
               aria-label="Episódio anterior"
-              className="flex h-10 min-w-[38px] items-center justify-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 text-xs font-medium text-slate-200 hover:bg-white/15 disabled:opacity-30 disabled:pointer-events-none active:scale-95 transition-all touch-manipulation whitespace-nowrap"
+              className="flex h-10 min-w-[38px] items-center justify-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 text-xs font-medium text-slate-200 hover:bg-white/15 disabled:opacity-30 disabled:pointer-events-none active:scale-95 transition-all touch-manipulation"
             >
               <SkipBack className="h-4 w-4" />
               <span className="hidden md:inline">Anterior</span>
@@ -92,12 +123,35 @@ export const EmbedControlBar: React.FC<EmbedControlBarProps> = ({
               disabled={!hasNextEpisode}
               onClick={onNextEpisode}
               aria-label="Próximo episódio"
-              className="flex h-10 min-w-[38px] items-center justify-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 text-xs font-medium text-slate-200 hover:bg-white/15 disabled:opacity-30 disabled:pointer-events-none active:scale-95 transition-all touch-manipulation whitespace-nowrap"
+              className="flex h-10 min-w-[38px] items-center justify-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 text-xs font-medium text-slate-200 hover:bg-white/15 disabled:opacity-30 disabled:pointer-events-none active:scale-95 transition-all touch-manipulation"
             >
               <span className="hidden md:inline">Próximo</span>
               <SkipForward className="h-4 w-4" />
             </button>
+
+            <button
+              type="button"
+              data-vp-control="true"
+              onClick={() => onOpenSheet('episodes')}
+              aria-label="Episódios"
+              className="flex h-10 items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 text-xs font-medium text-slate-200 hover:bg-white/15 active:scale-95 transition-all touch-manipulation"
+            >
+              <ListVideo className="h-4 w-4 text-[var(--vp-accent,#3b82f6)]" />
+              <span className="hidden sm:inline">Episódios</span>
+            </button>
           </>
+        )}
+
+        {onToggleRotate && (
+          <button
+            type="button"
+            data-vp-control="true"
+            onClick={onToggleRotate}
+            aria-label="Rodar ecrã"
+            className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-white hover:bg-white/15 active:scale-95 transition-all touch-manipulation sm:hidden"
+          >
+            <RotateCw className="h-4 w-4" />
+          </button>
         )}
 
         <button
@@ -118,6 +172,39 @@ export const EmbedControlBar: React.FC<EmbedControlBarProps> = ({
   );
 };
 
+interface VideoControlsOverlayProps {
+  title: string;
+  subtitle?: string;
+  compactEmbed?: boolean;
+  controlsVisible: boolean;
+  isLocked: boolean;
+  showUnlockPrompt: boolean;
+  mediaState: MediaPlaybackState;
+  capabilities: BrowserCapabilities;
+  hasEpisodes: boolean;
+  hasPrevEpisode: boolean;
+  hasNextEpisode: boolean;
+  isFullscreen: boolean;
+  autoMutedByBrowser: boolean;
+  seekStepSeconds: number;
+  onBack?: () => void;
+  onTogglePlay: () => void;
+  onSeekTo: (sec: number) => void;
+  onSeekBy: (delta: number) => void;
+  onVolumeChange: (vol: number) => void;
+  onToggleMute: () => void;
+  onUnmuteAutoplay: () => void;
+  onPrevEpisode: () => void;
+  onNextEpisode: () => void;
+  onToggleLock: () => void;
+  onOpenSheet: (sheet: Exclude<ActiveSheet, null>) => void;
+  onTogglePip: () => void;
+  onPromptCast: () => void;
+  onToggleFullscreen: () => void;
+  onToggleRotate?: () => void;
+  onSetQuality?: (index: number) => void;
+}
+
 export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
   title,
   subtitle,
@@ -125,11 +212,8 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
   controlsVisible,
   isLocked,
   showUnlockPrompt,
-  isCssRotatedLandscape = false,
   mediaState,
   capabilities,
-  sources,
-  activeSourceId,
   hasEpisodes,
   hasPrevEpisode,
   hasNextEpisode,
@@ -140,17 +224,18 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
   onTogglePlay,
   onSeekTo,
   onSeekBy,
-  onSelectQuality,
-  onSelectSource,
   onVolumeChange,
   onToggleMute,
   onUnmuteAutoplay,
   onPrevEpisode,
   onNextEpisode,
   onToggleLock,
+  onOpenSheet,
   onTogglePip,
   onPromptCast,
   onToggleFullscreen,
+  onToggleRotate,
+  onSetQuality,
 }) => {
   const isPlaying = mediaState.status === 'playing';
   const isBuffering =
@@ -164,64 +249,6 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
       ? Math.min(100, (mediaState.bufferedEnd / mediaState.duration) * 100)
       : 0;
 
-  const [hoverInfo, setHoverInfo] = useState<{ pct: number; time: number } | null>(
-    null
-  );
-
-  const [buttonSeekIndicator, setButtonSeekIndicator] = useState<{
-    side: 'left' | 'right';
-    delta: number;
-    targetTime: number;
-  } | null>(null);
-  const buttonSeekTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (buttonSeekTimerRef.current !== null) {
-        window.clearTimeout(buttonSeekTimerRef.current);
-      }
-    };
-  }, []);
-
-  const updateTimelineHover = useCallback(
-    (el: HTMLDivElement, clientX: number, clientY: number) => {
-      if (!mediaState.duration || mediaState.duration <= 0) return;
-      const rect = el.getBoundingClientRect();
-      const rawRatio = isCssRotatedLandscape
-        ? (clientY - rect.top) / Math.max(1, rect.height)
-        : (clientX - rect.left) / Math.max(1, rect.width);
-      const ratio = Math.max(0, Math.min(1, rawRatio));
-      setHoverInfo({ pct: ratio * 100, time: ratio * mediaState.duration });
-    },
-    [isCssRotatedLandscape, mediaState.duration]
-  );
-
-  const handleSeekButton = useCallback(
-    (delta: number) => {
-      const duration = mediaState.duration || 0;
-      const targetTime = Math.max(
-        0,
-        Math.min(
-          duration > 0 ? duration : mediaState.currentTime + Math.max(0, delta),
-          mediaState.currentTime + delta
-        )
-      );
-      onSeekBy(delta);
-      setButtonSeekIndicator({
-        side: delta < 0 ? 'left' : 'right',
-        delta,
-        targetTime,
-      });
-      if (buttonSeekTimerRef.current !== null) {
-        window.clearTimeout(buttonSeekTimerRef.current);
-      }
-      buttonSeekTimerRef.current = window.setTimeout(() => {
-        setButtonSeekIndicator(null);
-      }, 950);
-    },
-    [mediaState.currentTime, mediaState.duration, onSeekBy]
-  );
-
   if (isLocked) {
     return (
       <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
@@ -230,9 +257,9 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
             type="button"
             data-vp-control="true"
             onClick={onToggleLock}
-            className="pointer-events-auto inline-flex min-h-[44px] items-center gap-2 rounded-full border border-white/25 bg-black/85 px-5 py-2 text-xs sm:text-sm font-semibold text-white shadow-xl backdrop-blur-md active:scale-95 transition-all touch-manipulation"
+            className="pointer-events-auto inline-flex min-h-[46px] items-center gap-2 rounded-full border border-white/25 bg-black/85 px-6 py-2.5 text-xs sm:text-sm font-semibold text-white shadow-2xl backdrop-blur-xl active:scale-95 transition-all touch-manipulation"
           >
-            <Unlock className="h-4 w-4 text-[#FF0000]" />
+            <Unlock className="h-4 w-4 text-[var(--vp-accent,#3b82f6)] drop-shadow" />
             Desbloquear controlos
           </button>
         )}
@@ -242,26 +269,26 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
 
   return (
     <div
-      className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between transition-opacity duration-200 ${
+      className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between transition-opacity duration-300 ${
         controlsVisible ? 'opacity-100' : 'opacity-0'
       }`}
     >
       {/* Top Bar */}
       <div
-        className={`flex items-center justify-between gap-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3 sm:px-5 pt-3 pb-7 ${
+        className={`flex items-center justify-between gap-3 bg-gradient-to-b from-black/90 via-black/50 to-transparent px-3 sm:px-6 pt-3.5 pb-8 ${
           controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
         }`}
       >
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-3 min-w-0">
           {onBack && !compactEmbed && (
             <button
               type="button"
               data-vp-control="true"
               onClick={onBack}
               aria-label="Voltar"
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-black/45 text-white hover:bg-black/70 active:scale-95 transition-all touch-manipulation backdrop-blur-md"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-black/40 text-white hover:bg-black/60 hover:border-white/25 active:scale-95 transition-all touch-manipulation backdrop-blur-md shadow-lg"
             >
-              <ArrowLeft className="h-4 w-4" />
+              <ArrowLeft className="h-5 w-5" />
             </button>
           )}
           <div className="min-w-0">
@@ -277,21 +304,27 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <QualitySelectorMenu
-            mediaState={mediaState}
-            sources={sources}
-            activeSourceId={activeSourceId}
-            onSelectQuality={onSelectQuality}
-            onSelectSource={onSelectSource}
-            dropdownDirection="down"
-          />
+          {/* Automatic Adaptive Quality Badge */}
+          <div
+            className="inline-flex items-center gap-2 px-3 sm:px-3.5 py-1.5 rounded-full border border-white/15 bg-black/45 text-xs font-semibold text-white/95 backdrop-blur-md shadow-lg select-none"
+            title="Qualidade adaptativa automática baseada na disponibilidade da internet"
+          >
+            <span className="h-2 w-2 rounded-full bg-[var(--vp-accent,#3b82f6)] shadow-[0_0_10px_var(--vp-accent,#3b82f6)] animate-pulse" />
+            <span className="text-[11px] sm:text-xs font-medium tracking-wide">
+              {mediaState.detectedResolution
+                ? mediaState.detectedResolution.startsWith('Auto')
+                  ? mediaState.detectedResolution
+                  : `Auto · ${mediaState.detectedResolution}`
+                : 'Auto'}
+            </span>
+          </div>
 
           {autoMutedByBrowser && (
             <button
               type="button"
               data-vp-control="true"
               onClick={onUnmuteAutoplay}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-[#FF0000] px-3 py-1 text-xs font-semibold text-white shadow hover:bg-red-500 active:scale-95 transition-all touch-manipulation whitespace-nowrap"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[var(--vp-accent,#3b82f6)] px-3.5 py-1 text-xs font-semibold text-white shadow-lg shadow-[var(--vp-accent-glow,rgba(59,130,246,0.4))] hover:brightness-110 active:scale-95 transition-all touch-manipulation"
             >
               <VolumeX className="h-3.5 w-3.5" />
               Ativar som
@@ -304,7 +337,7 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
               data-vp-control="true"
               onClick={onPromptCast}
               aria-label="Transmitir"
-              className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full border border-white/10 bg-black/45 text-white hover:bg-black/70 active:scale-95 transition-all touch-manipulation backdrop-blur-md"
+              className="flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-2xl border border-white/10 bg-black/40 text-white hover:bg-black/60 hover:text-[var(--vp-accent,#3b82f6)] active:scale-95 transition-all touch-manipulation backdrop-blur-md shadow-lg"
             >
               <Cast className="h-4 w-4" />
             </button>
@@ -316,7 +349,7 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
               data-vp-control="true"
               onClick={onTogglePip}
               aria-label="Picture-in-Picture"
-              className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full border border-white/10 bg-black/45 text-white hover:bg-black/70 active:scale-95 transition-all touch-manipulation backdrop-blur-md"
+              className="flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-2xl border border-white/10 bg-black/40 text-white hover:bg-black/60 hover:text-[var(--vp-accent,#3b82f6)] active:scale-95 transition-all touch-manipulation backdrop-blur-md shadow-lg"
             >
               <PictureInPicture2 className="h-4 w-4" />
             </button>
@@ -324,156 +357,124 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
         </div>
       </div>
 
-      {/* Center Transport Controls */}
+      {/* Center Transport Controls with Modern Animated Seek & Play Buttons */}
       <div
-        className={`relative flex items-center justify-center gap-4 sm:gap-8 px-4 ${
+        className={`flex items-center justify-center gap-6 sm:gap-12 px-4 ${
           controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
         }`}
       >
-        {hasEpisodes && (
+        {/* Seek Backward / Previous Episode Button */}
+        {hasEpisodes ? (
           <button
             type="button"
             data-vp-control="true"
             disabled={!hasPrevEpisode}
             onClick={onPrevEpisode}
             aria-label="Episódio anterior"
-            className="hidden sm:flex h-10 w-10 items-center justify-center rounded-full bg-black/45 hover:bg-black/70 border border-white/15 text-white disabled:opacity-25 disabled:pointer-events-none active:scale-95 transition-all duration-150 touch-manipulation backdrop-blur-md"
+            className="group relative flex h-13 w-13 sm:h-14 sm:w-14 items-center justify-center rounded-2xl bg-black/45 hover:bg-black/65 border border-white/15 hover:border-[var(--vp-accent-border,rgba(59,130,246,0.5))] backdrop-blur-xl shadow-xl hover:shadow-[0_0_20px_var(--vp-accent-glow,rgba(59,130,246,0.3))] text-white disabled:opacity-25 disabled:pointer-events-none active:scale-90 transition-all duration-200 touch-manipulation"
           >
-            <SkipBack className="h-4 w-4" />
+            <SkipBack className="h-5 w-5 group-hover:scale-110 group-hover:text-[var(--vp-accent,#3b82f6)] transition-all duration-200" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            data-vp-control="true"
+            onClick={() => onSeekBy(-seekStepSeconds)}
+            aria-label={`Recuar ${seekStepSeconds} segundos`}
+            className="group relative flex h-13 w-13 sm:h-14 sm:w-14 items-center justify-center rounded-2xl bg-black/45 hover:bg-black/65 border border-white/15 hover:border-[var(--vp-accent-border,rgba(59,130,246,0.5))] backdrop-blur-xl shadow-xl hover:shadow-[0_0_20px_var(--vp-accent-glow,rgba(59,130,246,0.3))] text-white active:scale-90 transition-all duration-200 touch-manipulation cursor-pointer"
+          >
+            <div className="flex flex-col items-center justify-center">
+              <RotateCcw className="h-5 w-5 text-slate-100 group-hover:text-[var(--vp-accent,#3b82f6)] transition-transform duration-300 group-hover:-rotate-12 group-active:-rotate-45" />
+              <span className="text-[9px] font-mono font-bold tracking-tight text-slate-300 group-hover:text-[var(--vp-accent,#3b82f6)] mt-0.5">
+                -{seekStepSeconds}s
+              </span>
+            </div>
           </button>
         )}
 
-        <button
-          type="button"
-          data-vp-control="true"
-          onClick={() => handleSeekButton(-seekStepSeconds)}
-          aria-label={`Recuar ${seekStepSeconds} segundos`}
-          className="group flex h-11 w-11 sm:h-12 sm:w-12 flex-col items-center justify-center rounded-full bg-black/50 hover:bg-black/70 border border-white/15 text-white active:scale-95 transition-all duration-150 touch-manipulation cursor-pointer backdrop-blur-md"
-        >
-          <RotateCcw className="h-4 w-4 text-white/90 group-active:-rotate-12 transition-transform duration-150" />
-          <span className="text-[9px] font-mono font-semibold text-white/80 leading-none mt-0.5 tabular-nums">
-            -{seekStepSeconds}s
-          </span>
-        </button>
-
+        {/* Center Play / Pause Orb */}
         <button
           type="button"
           data-vp-control="true"
           onClick={onTogglePlay}
           aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
-          className="flex h-12 w-12 sm:h-14 sm:w-14 items-center justify-center rounded-full bg-black/60 hover:bg-black/80 border border-white/25 text-white backdrop-blur-md shadow-lg active:scale-95 transition-all duration-150 touch-manipulation cursor-pointer"
+          className="relative flex h-16 w-16 sm:h-20 sm:w-20 items-center justify-center rounded-3xl bg-gradient-to-br from-[var(--vp-accent,#3b82f6)] to-[var(--vp-accent-hover,#60a5fa)] text-white shadow-2xl hover:scale-105 active:scale-95 transition-all duration-200 touch-manipulation cursor-pointer border border-white/25"
+          style={{
+            boxShadow: '0 0 35px var(--vp-accent-glow, rgba(59,130,246,0.5)), 0 10px 20px rgba(0,0,0,0.4)',
+          }}
         >
           {isBuffering ? (
-            <Loader2 className="h-5 w-5 sm:h-6 sm:w-6 animate-spin text-white" />
+            <Loader2 className="h-8 w-8 animate-spin text-white" />
           ) : isPlaying ? (
-            <Pause className="h-5 w-5 sm:h-6 sm:w-6 fill-current" />
+            <Pause className="h-8 w-8 fill-current drop-shadow-md" />
           ) : (
-            <Play className="h-5 w-5 sm:h-6 sm:w-6 fill-current ml-0.5" />
+            <Play className="h-8 w-8 fill-current ml-1 drop-shadow-md" />
           )}
         </button>
 
-        <button
-          type="button"
-          data-vp-control="true"
-          onClick={() => handleSeekButton(seekStepSeconds)}
-          aria-label={`Avançar ${seekStepSeconds} segundos`}
-          className="group flex h-11 w-11 sm:h-12 sm:w-12 flex-col items-center justify-center rounded-full bg-black/50 hover:bg-black/70 border border-white/15 text-white active:scale-95 transition-all duration-150 touch-manipulation cursor-pointer backdrop-blur-md"
-        >
-          <RotateCw className="h-4 w-4 text-white/90 group-active:rotate-12 transition-transform duration-150" />
-          <span className="text-[9px] font-mono font-semibold text-white/80 leading-none mt-0.5 tabular-nums">
-            +{seekStepSeconds}s
-          </span>
-        </button>
-
-        {hasEpisodes && (
+        {/* Seek Forward / Next Episode Button */}
+        {hasEpisodes ? (
           <button
             type="button"
             data-vp-control="true"
             disabled={!hasNextEpisode}
             onClick={onNextEpisode}
             aria-label="Próximo episódio"
-            className="hidden sm:flex h-10 w-10 items-center justify-center rounded-full bg-black/45 hover:bg-black/70 border border-white/15 text-white disabled:opacity-25 disabled:pointer-events-none active:scale-95 transition-all duration-150 touch-manipulation backdrop-blur-md"
+            className="group relative flex h-13 w-13 sm:h-14 sm:w-14 items-center justify-center rounded-2xl bg-black/45 hover:bg-black/65 border border-white/15 hover:border-[var(--vp-accent-border,rgba(59,130,246,0.5))] backdrop-blur-xl shadow-xl hover:shadow-[0_0_20px_var(--vp-accent-glow,rgba(59,130,246,0.3))] text-white disabled:opacity-25 disabled:pointer-events-none active:scale-90 transition-all duration-200 touch-manipulation"
           >
-            <SkipForward className="h-4 w-4" />
+            <SkipForward className="h-5 w-5 group-hover:scale-110 group-hover:text-[var(--vp-accent,#3b82f6)] transition-all duration-200" />
           </button>
-        )}
-
-        {/* Text-only seek confirmation indicator (no thumbnail image) */}
-        {buttonSeekIndicator && (
-          <div
-            className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-30 flex items-center gap-1.5 rounded-full border border-white/20 bg-black/85 px-3 py-1.5 text-xs font-mono font-bold tabular-nums text-white shadow-xl backdrop-blur-md ${
-              buttonSeekIndicator.side === 'left'
-                ? 'left-4 sm:left-10'
-                : 'right-4 sm:right-10'
-            }`}
+        ) : (
+          <button
+            type="button"
+            data-vp-control="true"
+            onClick={() => onSeekBy(seekStepSeconds)}
+            aria-label={`Avançar ${seekStepSeconds} segundos`}
+            className="group relative flex h-13 w-13 sm:h-14 sm:w-14 items-center justify-center rounded-2xl bg-black/45 hover:bg-black/65 border border-white/15 hover:border-[var(--vp-accent-border,rgba(59,130,246,0.5))] backdrop-blur-xl shadow-xl hover:shadow-[0_0_20px_var(--vp-accent-glow,rgba(59,130,246,0.3))] text-white active:scale-90 transition-all duration-200 touch-manipulation cursor-pointer"
           >
-            <span>
-              {buttonSeekIndicator.delta > 0
-                ? `+${buttonSeekIndicator.delta}s`
-                : `${buttonSeekIndicator.delta}s`}
-            </span>
-            <span className="text-white/40">·</span>
-            <span className="text-[#FF0000]">
-              {formatClock(buttonSeekIndicator.targetTime)}
-            </span>
-          </div>
+            <div className="flex flex-col items-center justify-center">
+              <RotateCw className="h-5 w-5 text-slate-100 group-hover:text-[var(--vp-accent,#3b82f6)] transition-transform duration-300 group-hover:rotate-12 group-active:rotate-45" />
+              <span className="text-[9px] font-mono font-bold tracking-tight text-slate-300 group-hover:text-[var(--vp-accent,#3b82f6)] mt-0.5">
+                +{seekStepSeconds}s
+              </span>
+            </div>
+          </button>
         )}
       </div>
 
-      {/* Bottom Timeline & Action Bar (YouTube-Red Chronometer) */}
+      {/* Bottom Timeline & Modern Action Bar (Without Bottom Dock) */}
       <div
-        className={`bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 sm:px-5 pt-8 pb-2.5 sm:pb-3.5 space-y-2 ${
+        className={`bg-gradient-to-t from-black/95 via-black/80 to-transparent px-3 sm:px-6 pt-8 pb-3 sm:pb-4 space-y-2.5 ${
           controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
         }`}
       >
+        {/* Scrubber Track with Dynamic Glow */}
         <div
           data-vp-control="true"
-          onMouseMove={(e) =>
-            updateTimelineHover(e.currentTarget, e.clientX, e.clientY)
-          }
-          onMouseLeave={() => setHoverInfo(null)}
-          onTouchStart={(e) => {
-            const t = e.touches[0];
-            if (t) updateTimelineHover(e.currentTarget, t.clientX, t.clientY);
-          }}
-          onTouchMove={(e) => {
-            const t = e.touches[0];
-            if (t) updateTimelineHover(e.currentTarget, t.clientX, t.clientY);
-          }}
-          onTouchEnd={() => setHoverInfo(null)}
           className="relative w-full h-7 flex items-center group cursor-pointer"
         >
-          {/* Numeric Time Tooltip Only (No Thumbnail Image) */}
-          {hoverInfo && mediaState.duration > 0 && (
+          {/* Background Rail */}
+          <div className="w-full h-1.5 sm:h-2 rounded-full bg-white/20 backdrop-blur-md overflow-hidden relative">
+            {/* Buffered Stream Bar */}
             <div
-              className="pointer-events-none absolute bottom-8 -translate-x-1/2 z-40"
-              style={{
-                left: `${Math.max(8, Math.min(92, hoverInfo.pct))}%`,
-              }}
-            >
-              <span className="rounded-md bg-black/90 border border-white/15 px-2 py-0.5 text-[11px] font-mono font-bold tabular-nums text-[#FF0000] shadow-lg">
-                {formatClock(hoverInfo.time)}
-              </span>
-            </div>
-          )}
-
-          <div className="w-full h-1 sm:h-1.5 group-hover:h-2 transition-all duration-150 rounded-full bg-white/25 overflow-hidden relative">
-            <div
-              className="h-full bg-white/40 transition-[width] duration-200 rounded-full"
+              className="h-full bg-white/35 transition-[width] duration-200 rounded-full"
               style={{ width: `${bufferedPct}%` }}
             />
           </div>
 
+          {/* Played Progress Bar (Dynamic Gradient) */}
           <div
-            className="pointer-events-none absolute left-0 h-1 sm:h-1.5 group-hover:h-2 transition-all duration-150 rounded-full bg-[#FF0000]"
+            className="pointer-events-none absolute left-0 h-1.5 sm:h-2 rounded-full bg-gradient-to-r from-[var(--vp-accent,#3b82f6)] to-[var(--vp-accent-hover,#60a5fa)] shadow-[0_0_12px_var(--vp-accent-glow,rgba(59,130,246,0.5))]"
             style={{ width: `${progressPct}%` }}
           />
 
+          {/* Glowing Scrubber Thumb */}
           <div
-            className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-[#FF0000] shadow-md scale-90 sm:opacity-0 sm:group-hover:opacity-100 group-hover:scale-110 transition-all duration-150"
+            className="pointer-events-none absolute h-4 w-4 sm:h-4.5 sm:w-4.5 -translate-x-1/2 rounded-full bg-white border-2 border-[var(--vp-accent,#3b82f6)] shadow-[0_0_10px_var(--vp-accent-glow,rgba(59,130,246,0.7))] opacity-0 group-hover:opacity-100 transition-opacity"
             style={{ left: `${progressPct}%` }}
           />
 
+          {/* Native Slider Input */}
           <input
             type="range"
             data-vp-control="true"
@@ -487,18 +488,22 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
           />
         </div>
 
+        {/* Lower Row: Chronometer, Audio Quick Toggle, Episodes Button, Lock, Fullscreen */}
         <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-1.5 font-mono tabular-nums text-xs sm:text-sm font-semibold min-w-[75px]">
-            <span className="text-[#FF0000]">
+          {/* Chronometer styled with dynamic artwork theme */}
+          <div className="flex items-center gap-1.5 font-mono tabular-nums text-xs sm:text-sm font-bold min-w-[70px]">
+            <span className="text-[var(--vp-accent,#3b82f6)] drop-shadow-[0_0_10px_var(--vp-accent-glow,rgba(59,130,246,0.5))]">
               {formatClock(mediaState.currentTime)}
             </span>
-            <span className="text-white/40 text-xs">/</span>
-            <span className="text-white/80 text-xs font-normal">
+            <span className="text-white/30 text-xs">/</span>
+            <span className="text-white/60 text-xs font-normal">
               {formatClock(mediaState.duration)}
             </span>
           </div>
 
+          {/* Action Tools */}
           <div className="flex items-center gap-2">
+            {/* Desktop & Mobile Volume Controller */}
             <div
               className="relative flex items-center group/volume"
               onWheel={(e) => {
@@ -524,10 +529,10 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
                     ? 'Ativar som (M)'
                     : `Volume: ${Math.round((mediaState.isMuted ? 0 : mediaState.volume) * 100)}%`
                 }
-                className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 hover:bg-white/15 text-slate-200 hover:text-white active:scale-95 transition-all touch-manipulation backdrop-blur-md"
+                className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 hover:bg-white/15 text-slate-200 hover:text-[var(--vp-accent,#3b82f6)] active:scale-95 transition-all touch-manipulation backdrop-blur-md"
               >
                 {mediaState.isMuted || mediaState.volume === 0 ? (
-                  <VolumeX className="h-4 w-4 text-[#FF0000]" />
+                  <VolumeX className="h-4 w-4 text-amber-400" />
                 ) : mediaState.volume < 0.5 ? (
                   <Volume1 className="h-4 w-4" />
                 ) : (
@@ -535,16 +540,19 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
                 )}
               </button>
 
+              {/* Computer Mode Volume Slider */}
               <div className="hidden sm:flex items-center w-0 overflow-hidden group-hover/volume:w-32 group-focus-within/volume:w-32 transition-all duration-300 ease-out pl-0 group-hover/volume:pl-2 group-focus-within/volume:pl-2">
                 <div className="relative flex items-center w-20 h-6">
-                  <div className="w-full h-1.5 rounded-full bg-white/25 overflow-hidden">
+                  {/* Background Track */}
+                  <div className="w-full h-1.5 rounded-full bg-white/20 overflow-hidden">
                     <div
-                      className="h-full bg-[#FF0000] rounded-full transition-[width] duration-75"
+                      className="h-full bg-gradient-to-r from-[var(--vp-accent,#3b82f6)] to-[var(--vp-accent-hover,#60a5fa)] rounded-full transition-[width] duration-75"
                       style={{
                         width: `${mediaState.isMuted ? 0 : Math.round(mediaState.volume * 100)}%`,
                       }}
                     />
                   </div>
+                  {/* Range Input for Drag/Click */}
                   <input
                     type="range"
                     data-vp-control="true"
@@ -564,35 +572,73 @@ export const VideoControlsOverlay: React.FC<VideoControlsOverlayProps> = ({
                   />
                 </div>
                 <span className="text-[10px] font-mono tabular-nums text-slate-300 ml-1.5 select-none min-w-[28px]">
-                  {mediaState.isMuted
-                    ? '0%'
-                    : `${Math.round(mediaState.volume * 100)}%`}
+                  {mediaState.isMuted ? '0%' : `${Math.round(mediaState.volume * 100)}%`}
                 </span>
               </div>
             </div>
 
+            {/* Episodes Drawer Button (Only for series/anime) */}
+            {hasEpisodes && (
+              <button
+                type="button"
+                data-vp-control="true"
+                onClick={() => onOpenSheet('episodes')}
+                aria-label="Lista de episódios"
+                className="flex h-10 items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 hover:bg-white/20 px-3 text-xs font-semibold text-white active:scale-95 transition-all touch-manipulation backdrop-blur-md"
+              >
+                <ListVideo className="h-4 w-4 text-[var(--vp-accent,#3b82f6)]" />
+                <span className="hidden sm:inline">Episódios</span>
+              </button>
+            )}
+
+            {/* Screen Lock Button */}
             <button
               type="button"
               data-vp-control="true"
               onClick={onToggleLock}
               aria-label="Bloquear controlos"
               title="Bloquear controlos no ecrã"
-              className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 hover:bg-white/15 text-slate-300 hover:text-white active:scale-95 transition-all touch-manipulation backdrop-blur-md"
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 hover:bg-white/15 text-slate-300 hover:text-white active:scale-95 transition-all touch-manipulation backdrop-blur-md"
             >
               <Lock className="h-4 w-4" />
             </button>
 
+            {/* Mobile Rotate Button */}
+            {onToggleRotate && (
+              <button
+                type="button"
+                data-vp-control="true"
+                onClick={onToggleRotate}
+                aria-label="Rodar ecrã"
+                className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-white hover:bg-white/15 active:scale-95 transition-all touch-manipulation backdrop-blur-md sm:hidden"
+              >
+                <RotateCw className="h-4 w-4" />
+              </button>
+            )}
+
+            {/* Seletor de qualidade real (AUTO + níveis disponíveis) */}
+            {onSetQuality && (
+              <QualitySelector
+                qualities={mediaState.qualities}
+                currentQuality={mediaState.currentQuality}
+                detectedResolution={mediaState.detectedResolution}
+                onSetQuality={onSetQuality}
+                supported={true}
+              />
+            )}
+
+            {/* Fullscreen Button */}
             <button
               type="button"
               data-vp-control="true"
               onClick={onToggleFullscreen}
               aria-label={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
-              className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-xl border border-white/15 bg-white/10 hover:bg-white/20 text-white active:scale-95 transition-all touch-manipulation backdrop-blur-md"
+              className="group flex h-10 w-10 items-center justify-center rounded-xl border border-white/15 bg-white/10 hover:bg-white/20 text-white active:scale-95 transition-all touch-manipulation backdrop-blur-md shadow-sm"
             >
               {isFullscreen ? (
-                <Minimize className="h-4 w-4" />
+                <Minimize className="h-4 w-4 group-hover:text-[var(--vp-accent,#3b82f6)] transition-colors" />
               ) : (
-                <Maximize className="h-4 w-4" />
+                <Maximize className="h-4 w-4 group-hover:text-[var(--vp-accent,#3b82f6)] transition-colors" />
               )}
             </button>
           </div>

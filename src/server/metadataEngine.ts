@@ -32,6 +32,78 @@ export function isTmdbConfigured(): boolean {
   return Boolean(getTmdbKey());
 }
 
+export interface TmdbExternalIdentity {
+  tmdbId: number;
+  title: string;
+  originalTitle: string;
+  mediaType: 'movie' | 'series';
+  releaseYear: number | null;
+}
+
+/**
+ * Resolve a raw TMDB id to a title without requiring the id to be stored in
+ * our database. Used by the public embed resolver so a TMDB id that belongs to
+ * a title we already host can still be matched by its normalized title.
+ * Returns null when TMDB is not configured or the id does not exist.
+ */
+export async function lookupTmdbTitleById(
+  tmdbId: number,
+  preferredType?: 'movie' | 'series' | null
+): Promise<TmdbExternalIdentity | null> {
+  const key = getTmdbKey();
+  if (!key || !Number.isFinite(tmdbId) || tmdbId <= 0) return null;
+
+  const fetchOne = async (kind: 'movie' | 'tv'): Promise<Record<string, unknown> | null> => {
+    const url = `https://api.themoviedb.org/3/${kind}/${tmdbId}?api_key=${encodeURIComponent(
+      key
+    )}&language=pt-PT`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) return null;
+      return (await response.json()) as Record<string, unknown>;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const asIdentity = (
+    data: Record<string, unknown> | null,
+    kind: 'movie' | 'tv'
+  ): TmdbExternalIdentity | null => {
+    if (!data) return null;
+    const name = kind === 'tv' ? data.name || data.original_name : data.title || data.original_title;
+    const original =
+      kind === 'tv' ? data.original_name || data.name : data.original_title || data.title;
+    if (!name) return null;
+    const date = kind === 'tv' ? data.first_air_date : data.release_date;
+    const year = date ? Number(String(date).slice(0, 4)) : NaN;
+    return {
+      tmdbId,
+      title: String(name),
+      originalTitle: String(original || name),
+      mediaType: kind === 'tv' ? 'series' : 'movie',
+      releaseYear: Number.isFinite(year) && year > 0 ? year : null,
+    };
+  };
+
+  const order: Array<'movie' | 'tv'> =
+    preferredType === 'series'
+      ? ['tv', 'movie']
+      : preferredType === 'movie'
+        ? ['movie', 'tv']
+        : ['tv', 'movie'];
+
+  for (const kind of order) {
+    const identity = asIdentity(await fetchOne(kind), kind);
+    if (identity) return identity;
+  }
+  return null;
+}
+
 function classifyTmdbMedia(
   item: {
     media_type?: string;
@@ -247,17 +319,11 @@ export async function searchMetadata(
       return { tmdbConfigured: true, results };
     }
 
-    // Text search in TMDB (prefer typed endpoint when preferredType is provided so movies and TV never collide)
+    // Text search in TMDB multi (strip Season/Temporada suffixes if present)
     const cleanedTmdbQuery = trimmed
       .replace(/(?:\s+[-–:]?\s*)?(?:season|temporada)\s*\d+$/i, '')
       .trim() || trimmed;
-    const searchEndpoint =
-      preferredType === 'movie'
-        ? 'search/movie'
-        : preferredType === 'series' || preferredType === 'anime'
-          ? 'search/tv'
-          : 'search/multi';
-    const searchUrl = `https://api.themoviedb.org/3/${searchEndpoint}?api_key=${encodeURIComponent(
+    const searchUrl = `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(
       tmdbKey
     )}&query=${encodeURIComponent(cleanedTmdbQuery)}&language=pt-PT&include_adult=false`;
     const resp = await fetch(searchUrl);
@@ -266,25 +332,22 @@ export async function searchMetadata(
         results?: Array<Record<string, unknown>>;
       };
       for (const r of (data.results || []).slice(0, 12)) {
-        const inferredTmdbType =
-          searchEndpoint === 'search/movie'
-            ? 'movie'
-            : searchEndpoint === 'search/tv'
-              ? 'tv'
-              : String(r.media_type || '');
-        if (inferredTmdbType !== 'movie' && inferredTmdbType !== 'tv') continue;
+        if (r.media_type !== 'movie' && r.media_type !== 'tv') continue;
         const tmdbId = Number(r.id);
         const existing = localItems.find((li) => li.tmdbId === tmdbId);
         const releaseStr = String(r.release_date || r.first_air_date || '');
         const mType = classifyTmdbMedia(
           {
-            media_type: inferredTmdbType,
+            media_type: String(r.media_type),
             genre_ids: r.genre_ids as number[] | undefined,
             original_language: r.original_language as string | undefined,
             origin_country: r.origin_country as string[] | undefined,
           },
-          inferredTmdbType === 'movie' ? 'movie' : 'tv'
+          r.media_type === 'movie' ? 'movie' : 'tv'
         );
+        if (preferredType && preferredType !== mType) {
+          // still include, slightly lower confidence
+        }
         results.push({
           source: 'tmdb',
           tmdbId,
@@ -350,7 +413,7 @@ export async function fetchTmdbDetailsWithSeasons(
   if (ep === 'tv' && Array.isArray(d.seasons)) {
     const validSeasons = (d.seasons as Array<Record<string, unknown>>)
       .filter((s) => Number(s.season_number) > 0)
-      .slice(0, 25);
+      .slice(0, 10);
 
     for (const s of validSeasons) {
       const sNum = Number(s.season_number);
@@ -497,51 +560,11 @@ export async function enrichMediaMetadata(params: {
   const tmdbOnly = results.filter((r) => r.source === 'tmdb' && r.posterUrl);
   if (tmdbOnly.length === 0) return null;
 
-  if (params.mediaType === 'movie') {
-    return tmdbOnly.find((r) => r.mediaType === 'movie') || null;
-  }
-  if (params.mediaType === 'series' || params.mediaType === 'anime') {
-    return (
-      tmdbOnly.find((r) => r.mediaType === params.mediaType) ||
-      tmdbOnly.find((r) => r.mediaType === 'series' || r.mediaType === 'anime') ||
-      null
-    );
+  if (params.mediaType) {
+    const exactType = tmdbOnly.find((r) => r.mediaType === params.mediaType);
+    if (exactType) return exactType;
   }
   return tmdbOnly[0];
-}
-
-export async function checkTmdbMediaKind(
-  tmdbId: number,
-  expectedTitle?: string
-): Promise<'movie' | 'series' | null> {
-  const tmdbKey = getTmdbKey();
-  if (!tmdbKey || !tmdbId) return null;
-
-  const normExpected = expectedTitle ? normalizeTitle(expectedTitle) : '';
-  const [mResp, tvResp] = await Promise.all([
-    fetch(`https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${encodeURIComponent(tmdbKey)}&language=pt-PT`).catch(() => null),
-    fetch(`https://api.themoviedb.org/3/tv/${tmdbId}?api_key=${encodeURIComponent(tmdbKey)}&language=pt-PT`).catch(() => null),
-  ]);
-
-  const mOk = Boolean(mResp && mResp.ok);
-  const tvOk = Boolean(tvResp && tvResp.ok);
-  if (mOk && !tvOk) return 'movie';
-  if (tvOk && !mOk) return 'series';
-  if (mOk && tvOk && mResp && tvResp) {
-    const mJson = (await mResp.json().catch(() => ({}))) as { title?: string; original_title?: string };
-    const tvJson = (await tvResp.json().catch(() => ({}))) as { name?: string; original_name?: string };
-    if (normExpected) {
-      const mTitles = [normalizeTitle(mJson.title || ''), normalizeTitle(mJson.original_title || '')];
-      const tvTitles = [normalizeTitle(tvJson.name || ''), normalizeTitle(tvJson.original_name || '')];
-      if (mTitles.some((t) => t && (t === normExpected || t.includes(normExpected) || normExpected.includes(t)))) {
-        return 'movie';
-      }
-      if (tvTitles.some((t) => t && (t === normExpected || t.includes(normExpected) || normExpected.includes(t)))) {
-        return 'series';
-      }
-    }
-  }
-  return null;
 }
 
 export function cleanSeriesTitle(raw: string): string {
@@ -569,22 +592,22 @@ export interface TmdbUpdateItem {
 const CURATED_MULTIYEAR_CATALOG: TmdbUpdateItem[] = [
   // 2026
   {
-    tmdbId: 1100001,
+    tmdbId: 1003596,
     title: 'Avengers: Doomsday',
     mediaType: 'movie',
     releaseYear: 2026,
     synopsis: 'Os heróis enfrentam uma ameaça multiversal liderada pelo Doutor Destino.',
-    posterUrl: 'https://image.tmdb.org/t/p/w500/8cdWjvZQUExUUTzyp4t6EDMubfO.jpg',
-    backdropUrl: 'https://image.tmdb.org/t/p/w1280/9l1eZiJHmhr5jA625egvdngxqKe.jpg',
+    posterUrl: 'https://image.tmdb.org/t/p/w500/jzPwsojjFStf5lR5Nm07w2hH56G.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/rObL4of4eFA8yWaN9pRFo9aOVNi.jpg',
   },
   {
-    tmdbId: 1100002,
+    tmdbId: 224372,
     title: 'A Knight of the Seven Kingdoms',
     mediaType: 'series',
     releaseYear: 2026,
     synopsis: 'Um século antes de Game of Thrones, Sor Duncan e o jovem Egg percorrem Westeros.',
-    posterUrl: 'https://image.tmdb.org/t/p/w500/1XDDXPXGiI8id7MrUxK26VI48ue.jpg',
-    backdropUrl: 'https://image.tmdb.org/t/p/w1280/etj5CuMuamhEbhn04GjNIwlyZ1A.jpg',
+    posterUrl: 'https://image.tmdb.org/t/p/w500/k8yARbD9iYn2nRX2HvsopfKDN2r.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/7mkUu1F2hVUNgz24xO8HPx0D6mK.jpg',
   },
   {
     tmdbId: 1100003,
@@ -593,7 +616,7 @@ const CURATED_MULTIYEAR_CATALOG: TmdbUpdateItem[] = [
     releaseYear: 2026,
     synopsis: 'Frieren, Fern e Stark continuam a jornada para o norte em busca de respostas e memórias.',
     posterUrl: 'https://image.tmdb.org/t/p/w500/dqZENchTd7lp5zht7BdlqM7RBhD.jpg',
-    backdropUrl: 'https://image.tmdb.org/t/p/w1280/2u0v80qEa6v032u1xY2N82V1W23.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/rBOnrVlck7BIlGeWVlzYiZeg4l2.jpg',
   },
   // 2025
   {
@@ -603,7 +626,7 @@ const CURATED_MULTIYEAR_CATALOG: TmdbUpdateItem[] = [
     releaseYear: 2025,
     synopsis: 'Clark Kent procura reconciliar a sua herança kryptoniana com a sua educação humana em Smallville.',
     posterUrl: 'https://image.tmdb.org/t/p/w500/ombsmhYUqR4qqOLOxAyr5V8hbyv.jpg',
-    backdropUrl: 'https://image.tmdb.org/t/p/w1280/9l1eZiJHmhr5jA625egvdngxqKe.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/eGX66zonvc4bXg3rM08RUxdYSDx.jpg',
   },
   {
     tmdbId: 93405,
@@ -620,8 +643,8 @@ const CURATED_MULTIYEAR_CATALOG: TmdbUpdateItem[] = [
     mediaType: 'anime',
     releaseYear: 2025,
     synopsis: 'Sung Jinwoo comanda o exército das sombras para enfrentar masmorras cada vez mais perigosas.',
-    posterUrl: 'https://image.tmdb.org/t/p/w500/rsOQBzF3w8L27P9lH9v8J7E1S5P.jpg',
-    backdropUrl: 'https://image.tmdb.org/t/p/w1280/2u0v80qEa6v032u1xY2N82V1W23.jpg',
+    posterUrl: 'https://image.tmdb.org/t/p/w500/geCRueV3ElhRTr0xtJuEWJt6dJ1.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/xMNH87maNLt9n2bMDYeI6db5VFm.jpg',
   },
   // 2024
   {
@@ -630,8 +653,8 @@ const CURATED_MULTIYEAR_CATALOG: TmdbUpdateItem[] = [
     mediaType: 'series',
     releaseYear: 2024,
     synopsis: 'A dinastia Targaryen no auge do seu poder absoluto com mais de 15 dragões sob o seu domínio.',
-    posterUrl: 'https://image.tmdb.org/t/p/w500/1XDDXPXGiI8id7MrUxK26VI48ue.jpg',
-    backdropUrl: 'https://image.tmdb.org/t/p/w1280/etj5CuMuamhEbhn04GjNIwlyZ1A.jpg',
+    posterUrl: 'https://image.tmdb.org/t/p/w500/7V0Ebks0GgpKvQ7QbLAIdX5dos4.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/577eXC8wFQT0eUrJcgznSiFPRmk.jpg',
   },
   {
     tmdbId: 533535,
@@ -640,7 +663,7 @@ const CURATED_MULTIYEAR_CATALOG: TmdbUpdateItem[] = [
     releaseYear: 2024,
     synopsis: 'Wade Wilson junta-se a um Wolverine relutante para salvar a linha temporal do universo.',
     posterUrl: 'https://image.tmdb.org/t/p/w500/8cdWjvZQUExUUTzyp4t6EDMubfO.jpg',
-    backdropUrl: 'https://image.tmdb.org/t/p/w1280/9l1eZiJHmhr5jA625egvdngxqKe.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/by8z9Fe8y7p4jo2YlW2SZDnptyT.jpg',
   },
   {
     tmdbId: 85937,
@@ -649,7 +672,7 @@ const CURATED_MULTIYEAR_CATALOG: TmdbUpdateItem[] = [
     releaseYear: 2024,
     synopsis: 'Tanjiro visita o Hashira da Pedra, Himejima, para iniciar o rigoroso treino para a batalha final.',
     posterUrl: 'https://image.tmdb.org/t/p/w500/xUfRZu2mi8jH6SzQEJGP6tjBuYj.jpg',
-    backdropUrl: 'https://image.tmdb.org/t/p/w1280/2u0v80qEa6v032u1xY2N82V1W23.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/nTvM4mhqNlHIvUkI1gVnW6XP7GG.jpg',
   },
   {
     tmdbId: 693134,
@@ -658,7 +681,7 @@ const CURATED_MULTIYEAR_CATALOG: TmdbUpdateItem[] = [
     releaseYear: 2024,
     synopsis: 'Paul Atreides une-se a Chani e aos Fremen enquanto planeia vingar-se dos conspiradores que destruíram a sua família.',
     posterUrl: 'https://image.tmdb.org/t/p/w500/8b8R8l88Qje9dn9OE8PY05Nxl1X.jpg',
-    backdropUrl: 'https://image.tmdb.org/t/p/w1280/xOMo8BRK7PfcJv9JCnx7s5hj0x2.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/eZ239CUp1d6OryZEBPnO2n87gMG.jpg',
   },
   // 2023
   {
@@ -714,7 +737,7 @@ const CURATED_MULTIYEAR_CATALOG: TmdbUpdateItem[] = [
     releaseYear: 2022,
     synopsis: 'Denji funde-se com o demónio-motosserra Pochita e passa a caçar demónios para a Segurança Pública.',
     posterUrl: 'https://image.tmdb.org/t/p/w500/npdB6eFzizki0WaZ1OvKcJrWe97.jpg',
-    backdropUrl: 'https://image.tmdb.org/t/p/w1280/5DUMPBSnHOZmdBv81XEZXvD5g15.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/5DUMPBSnHOZsbBv81GFXZXvDpo6.jpg',
   },
   // 2021 & older
   {
@@ -732,7 +755,7 @@ const CURATED_MULTIYEAR_CATALOG: TmdbUpdateItem[] = [
     mediaType: 'series',
     releaseYear: 2021,
     synopsis: 'Duas irmãs lutam em lados opostos de uma guerra entre as cidades de Piltover e Zaun.',
-    posterUrl: 'https://image.tmdb.org/t/p/w500/fqldf2t8ztc93wn3kMx7.jpg',
+    posterUrl: 'https://image.tmdb.org/t/p/w500/87C0wecB8bHb1PsrKBI4kJiEkgV.jpg',
     backdropUrl: 'https://image.tmdb.org/t/p/w1280/rkB4LyZHo1NHXFEDHl9vSD9r1lI.jpg',
   },
   {
@@ -773,6 +796,43 @@ function mapTmdbItem(
       ? `${TMDB_IMAGE_BASE}/w1280${item.backdrop_path}`
       : '',
   };
+}
+
+/**
+ * Remove duplicados de qualquer origem (TMDB, iTunes, Jikan, TVMaze, catálogo
+ * curado). O mesmo título pode chegar com IDs diferentes conforme a fonte, por
+ * isso além do `tmdbId` também comparamos título normalizado + ano.
+ */
+function dedupeTmdbItems(items: TmdbUpdateItem[]): TmdbUpdateItem[] {
+  const seenIds = new Set<number>();
+  const seenTitles = new Set<string>();
+  const unique: TmdbUpdateItem[] = [];
+
+  for (const item of items) {
+    if (!item.tmdbId) continue;
+    if (seenIds.has(item.tmdbId)) continue;
+
+    const titleKey = `${normalizeTitle(item.title)}|${item.releaseYear ?? ''}`;
+    if (seenTitles.has(titleKey)) continue;
+
+    seenIds.add(item.tmdbId);
+    seenTitles.add(titleKey);
+    unique.push(item);
+  }
+
+  return unique;
+}
+
+/**
+ * Só apresentamos títulos com capa real do TMDB. Se o TMDB não tiver cartaz,
+ * o título é retirado da lista (nunca mostramos cartões sem capa).
+ */
+function hasTmdbCover(item: TmdbUpdateItem): boolean {
+  const url = String(item.posterUrl || '').trim();
+  return (
+    url.startsWith('https://image.tmdb.org/') ||
+    url.startsWith('https://media.themoviedb.org/')
+  );
 }
 
 export async function fetchTmdbTrendingOrUpdates(options?: {
@@ -919,14 +979,7 @@ export async function fetchTmdbTrendingOrUpdates(options?: {
       await Promise.all(fetches);
 
       if (collected.length > 0) {
-        const seen = new Set<number>();
-        const unique: TmdbUpdateItem[] = [];
-        for (const item of collected) {
-          if (!item.tmdbId || seen.has(item.tmdbId)) continue;
-          seen.add(item.tmdbId);
-          unique.push(item);
-        }
-        return unique;
+        return dedupeTmdbItems(collected).filter(hasTmdbCover);
       }
       if (query) {
         return [];
@@ -945,110 +998,7 @@ export async function fetchTmdbTrendingOrUpdates(options?: {
     return true;
   });
 
-  if (query || (year && curated.length < 6)) {
-    const extras: TmdbUpdateItem[] = [];
-    const tasks: Promise<void>[] = [];
-
-    if (mediaType === 'all' || mediaType === 'anime') {
-      const jikanUrl = query
-        ? `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=8`
-        : `https://api.jikan.moe/v4/anime?start_date=${year}-01-01&end_date=${year}-12-31&order_by=members&sort=desc&limit=8`;
-      tasks.push(
-        fetch(jikanUrl, { signal: AbortSignal.timeout(4000) })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((j) => {
-            if (Array.isArray(j?.data)) {
-              for (const a of j.data) {
-                if (!a?.mal_id || !a?.title) continue;
-                const aYear = a.year || (a.aired?.from ? Number(String(a.aired.from).slice(0, 4)) : null);
-                if (year && aYear && aYear !== year) continue;
-                extras.push({
-                  tmdbId: 90000000 + Number(a.mal_id),
-                  title: String(a.title_english || a.title),
-                  mediaType: 'anime',
-                  releaseYear: aYear || year || null,
-                  synopsis: String(a.synopsis || 'Anime disponível para adicionar ao catálogo.'),
-                  posterUrl: a.images?.jpg?.large_image_url || a.images?.jpg?.image_url || '',
-                  backdropUrl: a.images?.jpg?.large_image_url || '',
-                });
-              }
-            }
-          })
-          .catch(() => {})
-      );
-    }
-
-    if (mediaType === 'all' || mediaType === 'movie') {
-      const term = query || String(year);
-      tasks.push(
-        fetch(
-          `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=movie&entity=movie&limit=8`,
-          { signal: AbortSignal.timeout(4000) }
-        )
-          .then((r) => (r.ok ? r.json() : null))
-          .then((d) => {
-            if (Array.isArray(d?.results)) {
-              for (const m of d.results) {
-                const relYear = m.releaseDate ? Number(String(m.releaseDate).slice(0, 4)) : null;
-                if (year && relYear !== year) continue;
-                if (!m.trackName) continue;
-                extras.push({
-                  tmdbId: 80000000 + Number(m.trackId || Math.floor(Math.random() * 100000)),
-                  title: String(m.trackName),
-                  mediaType: 'movie',
-                  releaseYear: relYear,
-                  synopsis: String(m.longDescription || m.shortDescription || 'Filme detetado.'),
-                  posterUrl: String(m.artworkUrl100 || '').replace('100x100', '600x600'),
-                  backdropUrl: String(m.artworkUrl100 || '').replace('100x100', '1200x1200'),
-                });
-              }
-            }
-          })
-          .catch(() => {})
-      );
-    }
-
-    if (query && (mediaType === 'all' || mediaType === 'series')) {
-      tasks.push(
-        fetch(
-          `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`,
-          { signal: AbortSignal.timeout(4000) }
-        )
-          .then((r) => (r.ok ? r.json() : null))
-          .then((rows) => {
-            if (Array.isArray(rows)) {
-              for (const entry of rows.slice(0, 8)) {
-                const s = entry?.show;
-                if (!s?.id || !s?.name) continue;
-                const relYear = s.premiered ? Number(String(s.premiered).slice(0, 4)) : null;
-                if (year && relYear !== year) continue;
-                extras.push({
-                  tmdbId: 70000000 + Number(s.id),
-                  title: String(s.name),
-                  mediaType: 'series',
-                  releaseYear: relYear,
-                  synopsis: String(s.summary || '').replace(/<[^>]+>/g, '').trim(),
-                  posterUrl: s.image?.original || s.image?.medium || '',
-                  backdropUrl: s.image?.original || '',
-                });
-              }
-            }
-          })
-          .catch(() => {})
-      );
-    }
-
-    await Promise.allSettled(tasks);
-    const merged = [...curated, ...extras];
-    const seenIds = new Set<number>();
-    return merged.filter((m) => {
-      if (seenIds.has(m.tmdbId)) return false;
-      seenIds.add(m.tmdbId);
-      return true;
-    });
-  }
-
-  return curated;
+  return dedupeTmdbItems(curated).filter(hasTmdbCover);
 }
 
 

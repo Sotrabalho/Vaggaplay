@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, KeyRound, Loader2, Save } from 'lucide-react';
+import { CheckCircle2, Image as ImageIcon, KeyRound, Loader2, Save, Upload } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { SystemSettingsState } from '../../types/vagaplay';
 
 interface AdminSettingsTabProps {
   settings: SystemSettingsState | null;
-  onRefreshAll: () => void;
+  onRefreshAll?: () => void;
 }
 
 export const AdminSettingsTab: React.FC<AdminSettingsTabProps> = ({
@@ -25,6 +25,10 @@ export const AdminSettingsTab: React.FC<AdminSettingsTabProps> = ({
   const [confirmAdminPass, setConfirmAdminPass] = useState('');
   const [passSaving, setPassSaving] = useState(false);
   const [passNotice, setPassNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [faviconFile, setFaviconFile] = useState<File | null>(null);
+  const [logoFile, setLogoFile] = useState<File | null>(null);
+  const [brandSaving, setBrandSaving] = useState(false);
+  const [brandNotice, setBrandNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
     if (settings) {
@@ -39,6 +43,49 @@ export const AdminSettingsTab: React.FC<AdminSettingsTabProps> = ({
       );
     }
   }, [settings]);
+
+  const readAsDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+
+  const saveBranding = async () => {
+    setBrandNotice(null);
+    if (!faviconFile && !logoFile) {
+      setBrandNotice({ type: 'err', text: 'Escolhe pelo menos uma imagem.' });
+      return;
+    }
+    if (
+      (faviconFile && faviconFile.size > 5 * 1024 * 1024) ||
+      (logoFile && logoFile.size > 5 * 1024 * 1024)
+    ) {
+      setBrandNotice({ type: 'err', text: 'Cada imagem deve ter no máximo 5 MB / 5 MP.' });
+      return;
+    }
+    setBrandSaving(true);
+    try {
+      const payload: Record<string, string> = {};
+      if (faviconFile) payload.favicon = await readAsDataUrl(faviconFile);
+      if (logoFile) payload.logo = await readAsDataUrl(logoFile);
+      const resp = await authFetch('/api/admin/branding', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || 'Erro ao guardar imagens.');
+      setBrandNotice({ type: 'ok', text: 'Marca guardada. Atualiza a página para ver o favicon.' });
+      setFaviconFile(null);
+      setLogoFile(null);
+    } catch (err: any) {
+      setBrandNotice({ type: 'err', text: err?.message || 'Erro ao guardar imagens.' });
+    } finally {
+      setBrandSaving(false);
+    }
+  };
 
   const saveAll = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -84,7 +131,7 @@ export const AdminSettingsTab: React.FC<AdminSettingsTabProps> = ({
       ]);
 
       setSavedNotice('Configurações do sistema guardadas.');
-      onRefreshAll();
+      onRefreshAll?.();
     } catch {
       setSavedNotice('Erro de ligação ao guardar configurações.');
     }
@@ -139,7 +186,7 @@ export const AdminSettingsTab: React.FC<AdminSettingsTabProps> = ({
             Servidor e Domínio da API de Embed (VagaPlay)
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            Configure o endereço de servidor oficial apresentado na documentação pública e nos snippets iframe incorporados (ex.: https://vagaplay.stream).
+            Configure o endereço de servidor oficial apresentado na documentação pública e nos snippets iframe incorporados.
           </p>
         </div>
 
@@ -151,24 +198,9 @@ export const AdminSettingsTab: React.FC<AdminSettingsTabProps> = ({
                 type="url"
                 value={embedDomain}
                 onChange={(e) => setEmbedDomain(e.target.value)}
-                placeholder="https://vagaplay.stream"
+                placeholder="https://vagaplay.netlify.app"
                 className="flex-1 rounded-lg border border-white/10 bg-[#0B0D11] px-3 py-2 font-mono text-white"
               />
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 mt-2">
-              <span className="text-[11px] text-slate-400 mr-1">Sugestões:</span>
-              {['https://vagaplay.stream', 'https://vagaplay.site', 'https://vagaplay.app', 'https://vagaplay.tv'].map(
-                (preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setEmbedDomain(preset)}
-                    className="px-2 py-0.5 rounded-md bg-white/5 border border-white/10 hover:bg-white/15 text-[11px] font-mono text-blue-400 transition-colors"
-                  >
-                    {preset}
-                  </button>
-                )
-              )}
             </div>
           </div>
           <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
@@ -259,6 +291,57 @@ export const AdminSettingsTab: React.FC<AdminSettingsTabProps> = ({
         </button>
       </div>
     </form>
+
+    <section className="mt-6 max-w-3xl rounded-2xl border border-red-500/20 bg-[#12151C] p-6 space-y-4">
+      <div className="flex items-center gap-2.5">
+        <ImageIcon className="h-5 w-5 text-red-400" />
+        <div>
+          <h2 className="font-display text-lg font-semibold text-white">
+            Identidade Visual do Site
+          </h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Favicon (ícone do navegador) e logotipo. Máximo 5 MB / 5 MP por imagem.
+          </p>
+        </div>
+      </div>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <label className="space-y-2">
+          <span className="text-xs font-semibold text-slate-300">Favicon</span>
+          <input
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/svg+xml"
+            onChange={(e) => setFaviconFile(e.target.files?.[0] || null)}
+            className="block w-full text-xs text-slate-400 file:mr-3 file:rounded-lg file:border-0 file:bg-red-600 file:px-3 file:py-2 file:text-white"
+          />
+        </label>
+        <label className="space-y-2">
+          <span className="text-xs font-semibold text-slate-300">Logotipo</span>
+          <input
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/svg+xml"
+            onChange={(e) => setLogoFile(e.target.files?.[0] || null)}
+            className="block w-full text-xs text-slate-400 file:mr-3 file:rounded-lg file:border-0 file:bg-red-600 file:px-3 file:py-2 file:text-white"
+          />
+        </label>
+      </div>
+      <div className="flex items-center justify-between gap-3">
+        {brandNotice ? (
+          <span className={`inline-flex items-center gap-1.5 text-xs ${brandNotice.type === 'ok' ? 'text-emerald-400' : 'text-rose-400'}`}>
+            {brandNotice.type === 'ok' && <CheckCircle2 className="h-4 w-4" />}
+            {brandNotice.text}
+          </span>
+        ) : <span />}
+        <button
+          type="button"
+          onClick={saveBranding}
+          disabled={brandSaving}
+          className="inline-flex items-center gap-2 rounded-lg bg-red-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+        >
+          {brandSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+          Guardar imagem de marca
+        </button>
+      </div>
+    </section>
 
     <section className="mt-6 max-w-3xl rounded-2xl border border-white/[0.08] bg-[#12151C] p-6 space-y-4">
       <div className="flex items-center gap-2.5">

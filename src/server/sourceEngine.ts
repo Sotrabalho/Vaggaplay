@@ -86,14 +86,6 @@ export function createSlug(input: string): string {
   return base || `item-${Date.now()}`;
 }
 
-export function isMultiPartMovieTitle(title: string): boolean {
-  if (!title) return false;
-  if (/\b(?:season|temporada|epis[oó]dio|episode)\b/i.test(title) || /\bs\d{1,2}[._-]?e\d{1,4}\b/i.test(title)) {
-    return false;
-  }
-  return /\b(?:parte|part|pt\.?|cap[ií]tulo|vol\.?)\s*(?:[1-9]\d*|i{1,3}|iv|v)\b/i.test(title);
-}
-
 export function normalizeSourceUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (trimmed.startsWith('/uploads/')) {
@@ -286,11 +278,6 @@ export function analyzeSourceLink(rawUrl: string): AnalyzedSource {
   const tmdbMatch = trimmed.match(/tmdb[_/-]?(\d{2,8})/i);
   const detectedTmdbId = tmdbMatch ? Number(tmdbMatch[1]) : null;
 
-  const isExplicitMovieUrl =
-    /\/(?:detail\/)?(?:movie|filme|pelicula)\//i.test(pathAndQuery);
-  const isExplicitSeriesUrl =
-    /\/(?:detail\/)?(?:drama|series|tv)\//i.test(pathAndQuery);
-
   let detectedSeason: number | null = null;
   let detectedEpisode: number | null = null;
 
@@ -299,7 +286,7 @@ export function analyzeSourceLink(rawUrl: string): AnalyzedSource {
     /(\d{1,2})x(\d{1,4})/i,
     /temporada[-_ /]?(\d{1,3}).*?episodio[-_ /]?(\d{1,4})/i,
     /season[-_ /]?(\d{1,3}).*?episode[-_ /]?(\d{1,4})/i,
-    ...(isExplicitMovieUrl ? [] : [/\/(\d{1,2})\/(\d{1,3})(?:\.[a-z0-9]+)?$/i]),
+    /\/(\d{1,2})\/(\d{1,3})(?:\.[a-z0-9]+)?$/i,
   ];
   for (const re of seRegexes) {
     const m = trimmed.match(re);
@@ -309,7 +296,7 @@ export function analyzeSourceLink(rawUrl: string): AnalyzedSource {
       break;
     }
   }
-  if (detectedEpisode === null && !isExplicitMovieUrl) {
+  if (detectedEpisode === null) {
     const epOnly = trimmed.match(/(?:ep|episode|episodio)[-_ ]?(\d{1,4})/i);
     if (epOnly) {
       detectedSeason = 1;
@@ -323,11 +310,9 @@ export function analyzeSourceLink(rawUrl: string): AnalyzedSource {
   }
 
   let detectedMediaType: AnalyzedSource['detectedMediaType'] = null;
-  if (isExplicitMovieUrl && detectedSeason === null && detectedEpisode === null) {
-    detectedMediaType = 'movie';
-  } else if (/\b(anime|ova|ona|fansub)\b/i.test(fullLower)) {
+  if (/anime|ova|ona|fansub/i.test(fullLower)) {
     detectedMediaType = 'anime';
-  } else if (detectedSeason !== null || detectedEpisode !== null || isExplicitSeriesUrl) {
+  } else if (detectedSeason !== null || detectedEpisode !== null) {
     detectedMediaType = 'series';
   } else if (format !== 'other' && isValidUrl) {
     detectedMediaType = 'movie';
@@ -1342,31 +1327,21 @@ export async function extractPageMetadata(
               };
             });
 
-          const isExplicitMovieUrl =
-            /\/(?:detail\/)?(?:movie|filme|pelicula)\//i.test(parsedFinal.pathname);
-          const hasExplicitSeasonName = Boolean(
-            currentSeason.name &&
-              currentSeason.name !== 'not_season' &&
-              !/^(?:default|movie|filme|pelicula)$/i.test(String(currentSeason.name).trim())
-          );
-          const titleIsMultiPartMovie = isMultiPartMovieTitle(cleaned.title);
-          const subjectTypeNum = Number(pp.subjectType || 0);
-          const isExplicitMovieSubject = subjectTypeNum === 1;
-
           const hasSeriesSignals =
-            !isExplicitMovieUrl &&
-            !isExplicitMovieSubject &&
-            (episodes.length > 1 ||
-              availableSeasons.length > 1 ||
-              (rawSeasonNo !== null && hasExplicitSeasonName && !titleIsMultiPartMovie) ||
-              /(?:season|temporada)[-_ ]?\d+/i.test(rawName + finalUrl));
+            episodes.length > 1 ||
+            availableSeasons.length > 1 ||
+            (rawSeasonNo !== null && currentSeason.name !== 'not_season') ||
+            /(?:season|temporada)[-_ ]?\d+/i.test(rawName + finalUrl);
 
-          const mediaType: ExtractedPageMetadata['mediaType'] =
-            !hasSeriesSignals
-              ? 'movie'
-              : isLikelyAnime(cleaned.title, genres, finalUrl)
-                ? 'anime'
-                : 'series';
+          const mediaType: ExtractedPageMetadata['mediaType'] = isLikelyAnime(
+            cleaned.title,
+            genres,
+            finalUrl
+          )
+            ? 'anime'
+            : hasSeriesSignals
+              ? 'series'
+              : 'movie';
 
           const audioType: ExtractedPageMetadata['audioType'] =
             cleaned.audioHint ||
@@ -1399,7 +1374,7 @@ export async function extractPageMetadata(
             episodeNumber:
               mediaType === 'movie' ? null : currentEpNo,
             episodes: mediaType === 'movie' ? [] : episodes,
-            availableSeasons: mediaType === 'movie' ? [] : availableSeasons,
+            availableSeasons,
             sourceKind: 'next_data',
           };
 
@@ -1502,17 +1477,11 @@ export async function extractPageMetadata(
       }
     }
 
-    const isExplicitMovieUrl =
-      /\/(?:detail\/)?(?:movie|filme|pelicula)\//i.test(parsedFinal.pathname);
-    const ldSaysSeries =
-      ldType.includes('tvseries') ||
-      ldType.includes('tvseason') ||
-      ldType.includes('tvepisode');
-
-    if (discoveredMap.size === 0 && (!isExplicitMovieUrl || ldSaysSeries)) {
+    if (discoveredMap.size === 0) {
       let baseOrigin = '';
       let basePath = '';
       try {
+        const parsedFinal = new URL(finalUrl);
         baseOrigin = parsedFinal.origin;
         basePath = parsedFinal.pathname.replace(/\/\d+\/?$/, '');
       } catch {
@@ -1580,22 +1549,25 @@ export async function extractPageMetadata(
           )
         : [];
 
-    const titleIsMultiPartMovie = isMultiPartMovieTitle(cleaned.title);
     const hasSeriesSignals =
-      !isExplicitMovieUrl &&
-      !titleIsMultiPartMovie &&
-      (episodes.length >= 2 ||
-        ldSaysSeries ||
-        ogType.includes('tv_show') ||
-        ogType.includes('episode') ||
-        cleaned.seasonFromTitle !== null ||
-        /(?:temporada|season)[-_ /]?\d+/i.test(finalUrl));
+      episodes.length >= 2 ||
+      ldType.includes('tvseries') ||
+      ldType.includes('tvseason') ||
+      ldType.includes('tvepisode') ||
+      ogType.includes('tv_show') ||
+      ogType.includes('episode') ||
+      cleaned.seasonFromTitle !== null ||
+      /(?:temporada|season)[-_ /]?\d+/i.test(finalUrl);
 
-    const mediaType: ExtractedPageMetadata['mediaType'] = !hasSeriesSignals
-      ? 'movie'
-      : isLikelyAnime(cleaned.title, genres, finalUrl)
-        ? 'anime'
-        : 'series';
+    const mediaType: ExtractedPageMetadata['mediaType'] = isLikelyAnime(
+      cleaned.title,
+      genres,
+      finalUrl
+    )
+      ? 'anime'
+      : hasSeriesSignals
+        ? 'series'
+        : 'movie';
 
     const explicitEpisodeNo = ldObj?.episodeNumber
       ? Number(ldObj.episodeNumber)

@@ -59,6 +59,13 @@ export type AdminTab =
   | 'settings'
   | 'analytics';
 
+interface RealAnalytics {
+  totalViews: number;
+  uniqueVisitors: number;
+  today: { day: string; views: number; unique: number };
+  daily: Array<{ day: string; views: number; unique: number }>;
+}
+
 interface AdminOverviewStats {
   mediaCount: number;
   moviesCount: number;
@@ -122,6 +129,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [mediaList, setMediaList] = useState<MediaItem[]>([]);
   const [settings, setSettings] = useState<SystemSettingsState | null>(null);
   const [overview, setOverview] = useState<AdminOverviewStats | null>(null);
+  const [analytics, setAnalytics] = useState<RealAnalytics | null>(null);
   const [tmdbUpdatesCount, setTmdbUpdatesCount] = useState<number>(0);
   const [dataLoading, setDataLoading] = useState(false);
 
@@ -174,6 +182,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const oData = await overviewResult.value.json();
         setOverview(oData);
       }
+      authFetch('/api/admin/analytics')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((aData) => {
+          if (aData) setAnalytics(aData);
+        })
+        .catch(() => {});
+
       authFetch('/api/admin/tmdb-notifications')
         .then((r) => (r.ok ? r.json() : null))
         .then((tData) => {
@@ -358,7 +373,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-5 lg:gap-8 pb-12 sm:pb-16">
+    <div className="admin-scope grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-5 lg:gap-8 pb-12 sm:pb-16">
       {/* Sidebar */}
       <aside className="min-w-0 space-y-2 lg:border-r lg:border-white/[0.08] lg:pr-6">
         <div className="px-2 sm:px-3 pb-3 border-b border-white/[0.06] mb-2 sm:mb-3">
@@ -471,6 +486,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-400 mt-1">
                   Métricas detalhadas e inventário em tempo real da biblioteca de streaming.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-red-500/25 bg-red-500/5 p-5 space-y-3">
+                <div className="flex items-center gap-2">
+                  <TrendingUp className="h-4 w-4 text-red-400" />
+                  <p className="text-sm font-semibold text-white">Visitas reais ao site</p>
+                  <span className="ml-auto text-[10px] uppercase tracking-wider text-slate-500">anónimo</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div className="rounded-xl border border-white/10 bg-[#0B0D11] p-3">
+                    <p className="text-slate-400">Hoje</p>
+                    <p className="text-2xl font-bold text-white tabular-nums">{analytics?.today.views ?? 0}</p>
+                    <p className="text-[11px] text-slate-500">{analytics?.today.unique ?? 0} visitantes únicos</p>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-[#0B0D11] p-3">
+                    <p className="text-slate-400"> Últimos 30 dias</p>
+                    <p className="text-2xl font-bold text-white tabular-nums">{analytics?.totalViews ?? 0}</p>
+                    <p className="text-[11px] text-slate-500">visualizações</p>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-[#0B0D11] p-3">
+                    <p className="text-slate-400">Visitantes únicos</p>
+                    <p className="text-2xl font-bold text-white tabular-nums">{analytics?.uniqueVisitors ?? 0}</p>
+                    <p className="text-[11px] text-slate-500">identificadores anónimos</p>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Sem nomes, e-mails ou IPs. Cada visitante tem apenas um identificador aleatório guardado no próprio navegador.
                 </p>
               </div>
 
@@ -679,13 +722,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <AdminSourcesLibraryTab onRefreshAll={loadAdminData} />
         )}
         {activeTab === 'tmdb-notifications' && (
-          <AdminTmdbNotificationsTab
-            onRefreshAll={loadAdminData}
-            onUpdatesCountChange={setTmdbUpdatesCount}
-            onSelectTitleForSource={() => {
-              setActiveTab('sources');
-            }}
-          />
+          <AdminTmdbNotificationsTab onRefreshAll={loadAdminData} />
         )}
         {activeTab === 'catalog' && (
           <AdminCatalogTab
@@ -708,7 +745,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <AdminRequestsTab mediaList={mediaList} onRefreshAll={loadAdminData} />
         )}
         {activeTab === 'ads' && (
-          <AdminAdsTab settings={settings} onRefreshAll={loadAdminData} />
+          <AdminAdsTab />
         )}
         {activeTab === 'players' && (
           <AdminPlayersTab
