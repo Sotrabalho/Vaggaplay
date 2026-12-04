@@ -1,10 +1,9 @@
-import crypto from 'node:crypto';
+﻿import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import express, { Request, Response } from 'express';
 import multer from 'multer';
-import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, or } from 'drizzle-orm';
 import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
 import {
@@ -32,34 +31,34 @@ import {
   verifyAdminLogin,
 } from './src/server/adminAuth.ts';
 import {
-  checkTmdbMediaKind,
   cleanSeriesTitle,
   enrichMediaMetadata,
   fetchTmdbDetailsWithSeasons,
   fetchTmdbTrendingOrUpdates,
   findDuplicateMedia,
   isTmdbConfigured,
+  lookupTmdbTitleById,
   searchMetadata,
 } from './src/server/metadataEngine.ts';
+import {
+  enrichEpisodesFromTvmaze,
+  hasGenericEpisodeMetadata,
+  isGenericEpisodeTitle,
+} from './src/server/episodeEnrichment.ts';
 import { ensureInitialSeed } from './src/server/seed.ts';
+import { getAnalytics, registerView } from './src/server/analytics.ts';
 import {
   analyzeSourceLink,
   buildUrlFromPattern,
   createSlug,
   detectSeasonEpisodePattern,
   extractPageMetadata,
-  isMultiPartMovieTitle,
   isSafeRemoteUrl,
   normalizeSourceUrl,
   normalizeTitle,
   probeSourceUrl,
   resolvePlayableStream,
 } from './src/server/sourceEngine.ts';
-import {
-  BackupMediaEntry,
-  buildBackupZipBuffer,
-  parseBackupZipBuffer,
-} from './src/server/backupEngine.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const UPLOADS_ROOT = path.resolve(process.cwd(), 'uploads');
@@ -192,6 +191,20 @@ async function backfillSeriesEpisodesFromTmdb(
       return false;
     }
     let changed = false;
+
+    // Detect thumbnails that are shared by several episodes (providers often
+    // reuse the series cover for every episode) so TMDB can replace them with
+    // a real still for each episode.
+    const existingEpisodes = await db
+      .select()
+      .from(episodes)
+      .where(eq(episodes.mediaItemId, item.id));
+    const thumbCounts = new Map<string, number>();
+    for (const existing of existingEpisodes) {
+      const thumb = (existing.thumbnailUrl || '').trim();
+      if (thumb) thumbCounts.set(thumb, (thumbCounts.get(thumb) || 0) + 1);
+    }
+
     for (const s of details.seasons) {
       let [existingSeason] = await db
         .select()
@@ -247,30 +260,30 @@ async function backfillSeriesEpisodesFromTmdb(
             });
             changed = true;
           } else {
-            const isGenericTitle = /^(?:epis[oó]dio|cap[ií]tulo|ep\.?)\s*\d*$/i.test(
-              (existingEp.title || '').trim()
-            );
-            const nextTitle =
-              isGenericTitle && ep.title && !/^(?:epis[oó]dio|ep\.?)\s*\d*$/i.test(ep.title.trim())
-                ? ep.title
-                : existingEp.title;
-            const nextThumb = existingEp.thumbnailUrl || ep.thumbnailUrl || '';
-            const nextSynopsis = existingEp.synopsis || ep.synopsis || '';
-            const nextDuration = existingEp.durationSeconds || ep.durationSeconds || 0;
-            if (
-              nextTitle !== existingEp.title ||
-              nextThumb !== existingEp.thumbnailUrl ||
-              nextSynopsis !== existingEp.synopsis
-            ) {
-              await db
-                .update(episodes)
-                .set({
-                  title: nextTitle,
-                  thumbnailUrl: nextThumb,
-                  synopsis: nextSynopsis,
-                  durationSeconds: nextDuration,
-                })
-                .where(eq(episodes.id, existingEp.id));
+            // Fill real metadata on episodes imported as "Episódio N".
+            const patch: Partial<typeof episodes.$inferInsert> = {};
+            // TMDB in pt-PT is authoritative: replace generic titles and titles
+            // that arrived in another language so the catalog stays Portuguese.
+            if (ep.title && !isGenericEpisodeTitle(ep.title) && ep.title !== existingEp.title) {
+              patch.title = ep.title;
+            }
+            if (!(existingEp.synopsis || '').trim() && ep.synopsis) {
+              patch.synopsis = ep.synopsis;
+            }
+            const currentThumb = (existingEp.thumbnailUrl || '').trim();
+            const sharedThumb =
+              !currentThumb ||
+              (thumbCounts.get(currentThumb) || 0) > 1 ||
+              currentThumb === (item.posterUrl || '').trim() ||
+              currentThumb === (item.backdropUrl || '').trim();
+            if (ep.thumbnailUrl && sharedThumb) {
+              patch.thumbnailUrl = ep.thumbnailUrl;
+            }
+            if (!existingEp.durationSeconds && ep.durationSeconds) {
+              patch.durationSeconds = ep.durationSeconds;
+            }
+            if (Object.keys(patch).length > 0) {
+              await db.update(episodes).set(patch).where(eq(episodes.id, existingEp.id));
               changed = true;
             }
           }
@@ -284,7 +297,73 @@ async function backfillSeriesEpisodesFromTmdb(
   }
 }
 
-const TMDB_EPISODE_ENRICHED_MEDIA_IDS = new Set<number>();
+// Avoid hammering metadata providers on every page view when a show cannot be
+// matched (e.g. obscure anime). Retry at most once every 30 minutes per title.
+const episodeEnrichAttempts = new Map<number, number>();
+const EPISODE_ENRICH_COOLDOWN = 1000 * 60 * 30;
+// TMDB is the only source that returns localized (pt-PT) episode titles, so it
+// runs once per series per process even when TVMaze already filled metadata.
+const tmdbLocalizedThisProcess = new Set<number>();
+
+async function enrichEpisodeMetadataIfNeeded(
+  item: typeof mediaItems.$inferSelect,
+  currentEpisodes: Array<typeof episodes.$inferSelect>
+): Promise<boolean> {
+  if (item.mediaType === 'movie' || currentEpisodes.length === 0) return false;
+
+  const needsMetadata =
+    currentEpisodes.length < 3 || hasGenericEpisodeMetadata(currentEpisodes);
+  const canTryTmdb =
+    isTmdbConfigured() && Boolean(item.tmdbId) && !tmdbLocalizedThisProcess.has(item.id);
+  if (!needsMetadata && !canTryTmdb) return false;
+
+  const lastAttempt = episodeEnrichAttempts.get(item.id) || 0;
+  if (Date.now() - lastAttempt < EPISODE_ENRICH_COOLDOWN) return false;
+
+  let changed = false;
+  let failed = false;
+
+  // 1) TMDB (most accurate, localized to pt-PT) when a key is configured.
+  if (canTryTmdb) {
+    try {
+      changed = (await backfillSeriesEpisodesFromTmdb(item)) || changed;
+      tmdbLocalizedThisProcess.add(item.id);
+    } catch (error) {
+      failed = true;
+      console.warn('TMDB episode metadata warning:', error);
+    }
+  }
+
+  // 2) Keyless fallback so titles/stills still arrive without a TMDB key.
+  try {
+    const afterTmdb = await db
+      .select()
+      .from(episodes)
+      .where(eq(episodes.mediaItemId, item.id));
+    if (hasGenericEpisodeMetadata(afterTmdb)) {
+      const updated = await enrichEpisodesFromTvmaze({
+        id: item.id,
+        title: item.title,
+        originalTitle: item.originalTitle,
+        mediaType: item.mediaType,
+        releaseYear: item.releaseYear,
+        posterUrl: item.posterUrl,
+        backdropUrl: item.backdropUrl,
+      });
+      changed = updated > 0 || changed;
+    }
+  } catch (error) {
+    failed = true;
+    console.warn('Episode metadata enrichment warning:', error);
+  }
+
+  // Only start the cooldown when the attempt actually completed. A transient
+  // database/network error should be retried on the next page view instead of
+  // leaving the series with generic titles for half an hour.
+  if (!failed) episodeEnrichAttempts.set(item.id, Date.now());
+
+  return changed;
+}
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
@@ -337,478 +416,10 @@ const uploadMiddleware = multer({
   },
 });
 
-const zipUploadMiddleware = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: 25 * 1024 * 1024, // 25MB max compressed ZIP size
-  },
-  fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    const mime = (file.mimetype || '').toLowerCase();
-    if (
-      ext !== '.zip' &&
-      !mime.includes('zip')
-    ) {
-      cb(new Error('Apenas arquivos no formato .zip são aceites para importação.'));
-      return;
-    }
-    cb(null, true);
-  },
-});
-
-const CATALOG_CACHE = new Map<
-  string,
-  { payload: unknown; expiresAt: number }
->();
-
-function invalidateCatalogCache() {
-  CATALOG_CACHE.clear();
-}
-
-async function auditAndRepairMisclassifiedCatalog(): Promise<{
-  fixedMoviesCount: number;
-  expandedSeriesCount: number;
-  fixedItems: Array<{ id: number; title: string; from: string; to: string }>;
-}> {
-  const fixedItems: Array<{ id: number; title: string; from: string; to: string }> = [];
-  let fixedMoviesCount = 0;
-  let expandedSeriesCount = 0;
-
-  try {
-    const allMedia = await db.select().from(mediaItems);
-    const allSources = await db.select().from(videoSources);
-    const allEpisodes = await db.select().from(episodes);
-
-    const sourcesByMedia = new Map<number, Array<typeof videoSources.$inferSelect>>();
-    for (const s of allSources) {
-      const list = sourcesByMedia.get(s.mediaItemId) || [];
-      list.push(s);
-      sourcesByMedia.set(s.mediaItemId, list);
-    }
-
-    const epsByMedia = new Map<number, Array<typeof episodes.$inferSelect>>();
-    for (const e of allEpisodes) {
-      const list = epsByMedia.get(e.mediaItemId) || [];
-      list.push(e);
-      epsByMedia.set(e.mediaItemId, list);
-    }
-
-    for (const item of allMedia) {
-      if (item.mediaType === 'movie') continue;
-      const srcs = sourcesByMedia.get(item.id) || [];
-      const eps = epsByMedia.get(item.id) || [];
-
-      const hasExplicitMovieUrl =
-        srcs.length > 0 &&
-        srcs.every((s) => /\/(?:detail\/)?(?:movie|filme|pelicula)\//i.test(s.url));
-      const hasAnySeriesUrl = srcs.some((s) =>
-        /\/(?:detail\/)?(?:drama|series|tv)\//i.test(s.url) ||
-        /[sS]\d{1,2}[._-]?[eE]\d{1,4}/.test(s.url)
-      );
-      const distinctUrls = new Set(srcs.map((s) => s.normalizedUrl));
-      const multiPartMovie =
-        isMultiPartMovieTitle(item.title) && distinctUrls.size <= 1 && !hasAnySeriesUrl;
-
-      let confirmedMovieByTmdb = false;
-      if (!hasExplicitMovieUrl && !multiPartMovie && item.tmdbId && distinctUrls.size <= 1 && !hasAnySeriesUrl) {
-        const kind = await checkTmdbMediaKind(item.tmdbId, item.title);
-        if (kind === 'movie') {
-          confirmedMovieByTmdb = true;
-        }
-      }
-
-      if (hasExplicitMovieUrl || multiPartMovie || confirmedMovieByTmdb) {
-        let nextTmdbId = item.tmdbId;
-        let nextPoster = item.posterUrl;
-        let nextBackdrop = item.backdropUrl;
-        let nextSynopsis = item.synopsis;
-        let nextTitle = item.title;
-        let nextOrig = item.originalTitle;
-        let nextYear = item.releaseYear;
-
-        if (isTmdbConfigured() && item.tmdbId) {
-          const currentKind = await checkTmdbMediaKind(item.tmdbId, item.title);
-          if (currentKind === 'series') {
-            // Re-match specifically as movie because TMDB ID was previously mismatched to a TV show
-            const firstSrc = srcs[0];
-            const slugTitle = firstSrc
-              ? analyzeSourceLink(firstSrc.url).inferredTitle || item.title
-              : item.title;
-            const movieMatch = await enrichMediaMetadata({
-              title: slugTitle,
-              mediaType: 'movie',
-            });
-            if (movieMatch) {
-              nextTmdbId = movieMatch.tmdbId;
-              nextPoster = movieMatch.posterUrl || nextPoster;
-              nextBackdrop = movieMatch.backdropUrl || nextBackdrop;
-              nextSynopsis = movieMatch.synopsis || nextSynopsis;
-              nextTitle = movieMatch.title || nextTitle;
-              nextOrig = movieMatch.originalTitle || nextOrig;
-              nextYear = movieMatch.releaseYear || nextYear;
-            } else {
-              nextTmdbId = null;
-            }
-          }
-        }
-
-        await db
-          .update(mediaItems)
-          .set({
-            mediaType: 'movie',
-            title: nextTitle,
-            originalTitle: nextOrig,
-            normalizedTitle: normalizeTitle(nextTitle),
-            tmdbId: nextTmdbId,
-            posterUrl: nextPoster,
-            backdropUrl: nextBackdrop,
-            synopsis: nextSynopsis,
-            releaseYear: nextYear,
-            updatedAt: new Date(),
-          })
-          .where(eq(mediaItems.id, item.id));
-
-        if (srcs.length > 0) {
-          await db
-            .update(videoSources)
-            .set({ seasonId: null, episodeId: null, updatedAt: new Date() })
-            .where(eq(videoSources.mediaItemId, item.id));
-        }
-        if (eps.length > 0) {
-          await db.delete(episodes).where(eq(episodes.mediaItemId, item.id));
-        }
-        await db.delete(seasons).where(eq(seasons.mediaItemId, item.id));
-
-        fixedMoviesCount++;
-        fixedItems.push({
-          id: item.id,
-          title: nextTitle,
-          from: item.mediaType,
-          to: 'movie',
-        });
-      }
-    }
-
-    // Expand series/anime sources stuck with episodeId = null that actually point to multi-episode pages
-    for (const src of allSources) {
-      if (src.episodeId !== null || !src.isActive) continue;
-      const parent = allMedia.find((m) => m.id === src.mediaItemId);
-      if (!parent || parent.mediaType === 'movie') continue;
-      if (fixedItems.some((f) => f.id === parent.id)) continue;
-
-      const pageMeta = await extractPageMetadata(src.url);
-      const collectedEpisodes = [...(pageMeta?.episodes || [])];
-      const urlHasExplicitSeasonOrEp =
-        /(?:season|temporada)[-_ ]?\d+/i.test(src.url) ||
-        /\/\d{1,4}\/?$/.test(src.url) ||
-        /[sS]\d{1,2}[._-]?[eE]\d{1,4}/.test(src.url);
-      if (
-        !urlHasExplicitSeasonOrEp &&
-        pageMeta?.availableSeasons &&
-        pageMeta.availableSeasons.length > 1
-      ) {
-        for (const avSeason of pageMeta.availableSeasons.slice(0, 20)) {
-          if (avSeason.seasonNumber === (pageMeta.seasonNumber || 1)) continue;
-          const sMeta = await extractPageMetadata(avSeason.url).catch(() => null);
-          if (sMeta?.episodes?.length) {
-            for (const sEp of sMeta.episodes) {
-              collectedEpisodes.push({
-                ...sEp,
-                seasonNumber: sEp.seasonNumber || avSeason.seasonNumber,
-              });
-            }
-          }
-        }
-      }
-
-      if (collectedEpisodes.length > 1) {
-        let addedAny = false;
-        for (const discEp of collectedEpisodes) {
-          const sNum = discEp.seasonNumber || pageMeta?.seasonNumber || 1;
-          let [season] = await db
-            .select()
-            .from(seasons)
-            .where(
-              and(
-                eq(seasons.mediaItemId, parent.id),
-                eq(seasons.seasonNumber, sNum)
-              )
-            )
-            .limit(1);
-          if (!season) {
-            [season] = await db
-              .insert(seasons)
-              .values({
-                mediaItemId: parent.id,
-                seasonNumber: sNum,
-                title: `Temporada ${sNum}`,
-                posterUrl: parent.posterUrl || '',
-                downloadEnabled: true,
-              })
-              .returning();
-          }
-          let [ep] = await db
-            .select()
-            .from(episodes)
-            .where(
-              and(
-                eq(episodes.mediaItemId, parent.id),
-                eq(episodes.seasonNumber, sNum),
-                eq(episodes.episodeNumber, discEp.episodeNumber)
-              )
-            )
-            .limit(1);
-          if (!ep) {
-            [ep] = await db
-              .insert(episodes)
-              .values({
-                mediaItemId: parent.id,
-                seasonId: season.id,
-                seasonNumber: sNum,
-                episodeNumber: discEp.episodeNumber,
-                title: discEp.title || `Episódio ${discEp.episodeNumber}`,
-                synopsis: discEp.synopsis || '',
-                thumbnailUrl:
-                  discEp.thumbnailUrl ||
-                  parent.backdropUrl ||
-                  parent.posterUrl ||
-                  '',
-                isActive: true,
-                downloadEnabled: true,
-                sortOrder: discEp.episodeNumber,
-              })
-              .returning();
-          }
-          const epAnalysis = analyzeSourceLink(discEp.url);
-          const epKey = canonicalSourceKey(discEp.url);
-          const existingEpSrc = await db
-            .select()
-            .from(videoSources)
-            .where(sql`lower(${videoSources.normalizedUrl}) = ${epKey}`)
-            .limit(1);
-          if (existingEpSrc.length === 0) {
-            await db.insert(videoSources).values({
-              mediaItemId: parent.id,
-              seasonId: season.id,
-              episodeId: ep.id,
-              url: discEp.url,
-              normalizedUrl: epAnalysis.normalizedUrl,
-              sourceNature: epAnalysis.sourceNature,
-              format: epAnalysis.format,
-              quality: epAnalysis.detectedQuality || src.quality || '1080p',
-              language: epAnalysis.detectedLanguage || src.language || 'PT-PT',
-              validationStatus: epAnalysis.validationStatus,
-              validationDetails: epAnalysis.validationDetails,
-              compatibilityScore: epAnalysis.compatibilityScore,
-              isActive: true,
-              downloadable: src.downloadable,
-              downloadUrl: src.downloadable ? discEp.url : null,
-            });
-            addedAny = true;
-          }
-        }
-        if (addedAny) {
-          await db.delete(videoSources).where(eq(videoSources.id, src.id));
-          expandedSeriesCount++;
-        }
-      }
-    }
-
-    if (fixedMoviesCount > 0 || expandedSeriesCount > 0) {
-      invalidateCatalogCache();
-    }
-  } catch (err) {
-    console.warn('Catalog type audit warning:', err);
-  }
-
-  return { fixedMoviesCount, expandedSeriesCount, fixedItems };
-}
-
-function canonicalSourceKey(rawUrl: string): string {
-  return normalizeSourceUrl(rawUrl).toLowerCase().trim();
-}
-
-async function findGlobalDuplicateSource(
-  rawUrl: string,
-  excludeSourceId?: number
-): Promise<{
-  source: typeof videoSources.$inferSelect;
-  mediaTitle: string;
-} | null> {
-  const norm = normalizeSourceUrl(rawUrl);
-  const key = canonicalSourceKey(rawUrl);
-  if (!key) return null;
-
-  const matches = await db
-    .select()
-    .from(videoSources)
-    .where(
-      or(
-        eq(videoSources.normalizedUrl, norm),
-        sql`lower(${videoSources.normalizedUrl}) = ${key}`
-      )
-    );
-
-  const match = matches.find((row) => row.id !== excludeSourceId);
-  if (!match) return null;
-
-  const [media] = await db
-    .select({ title: mediaItems.title })
-    .from(mediaItems)
-    .where(eq(mediaItems.id, match.mediaItemId))
-    .limit(1);
-
-  return {
-    source: match,
-    mediaTitle: media?.title || `Conteúdo #${match.mediaItemId}`,
-  };
-}
-
-async function deduplicateGlobalVideoSources(): Promise<{
-  totalGroupsCleaned: number;
-  removedSourcesCount: number;
-  removedDuplicateMediaCount: number;
-}> {
-  const allSources = await db.select().from(videoSources);
-  const allMedia = await db.select().from(mediaItems);
-  const mediaMap = new Map(allMedia.map((m) => [m.id, m]));
-
-  const groups = new Map<string, Array<typeof videoSources.$inferSelect>>();
-  for (const src of allSources) {
-    const key = canonicalSourceKey(src.url);
-    if (!key) continue;
-    const list = groups.get(key) || [];
-    list.push(src);
-    groups.set(key, list);
-  }
-
-  const deleteIds: number[] = [];
-  const affectedMediaIds = new Set<number>();
-  let totalGroupsCleaned = 0;
-
-  for (const [, list] of groups.entries()) {
-    if (list.length <= 1) {
-      const only = list[0];
-      const expectedNorm = normalizeSourceUrl(only.url);
-      if (only.normalizedUrl !== expectedNorm) {
-        await db
-          .update(videoSources)
-          .set({ normalizedUrl: expectedNorm })
-          .where(eq(videoSources.id, only.id));
-      }
-      continue;
-    }
-
-    totalGroupsCleaned++;
-    const sorted = [...list].sort((a, b) => {
-      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
-      const ma = mediaMap.get(a.mediaItemId);
-      const mb = mediaMap.get(b.mediaItemId);
-      const maGood = ma && ma.posterUrl && ma.status === 'active' ? 1 : 0;
-      const mbGood = mb && mb.posterUrl && mb.status === 'active' ? 1 : 0;
-      if (maGood !== mbGood) return mbGood - maGood;
-      if (a.compatibilityScore !== b.compatibilityScore) {
-        return b.compatibilityScore - a.compatibilityScore;
-      }
-      if (a.priority !== b.priority) return a.priority - b.priority;
-      return a.id - b.id;
-    });
-
-    const winner = sorted[0];
-    const winnerNorm = normalizeSourceUrl(winner.url);
-    if (winner.normalizedUrl !== winnerNorm) {
-      await db
-        .update(videoSources)
-        .set({ normalizedUrl: winnerNorm })
-        .where(eq(videoSources.id, winner.id));
-    }
-
-    for (let i = 1; i < sorted.length; i++) {
-      deleteIds.push(sorted[i].id);
-      affectedMediaIds.add(sorted[i].mediaItemId);
-    }
-  }
-
-  for (let i = 0; i < deleteIds.length; i += 200) {
-    const chunk = deleteIds.slice(i, i + 200);
-    await db.delete(videoSources).where(inArray(videoSources.id, chunk));
-  }
-
-  let removedDuplicateMediaCount = 0;
-  if (affectedMediaIds.size > 0) {
-    const remainingSources = await db.select().from(videoSources);
-    const remainingMediaIds = new Set(remainingSources.map((s) => s.mediaItemId));
-
-    const mediaWithSources = allMedia.filter((m) => remainingMediaIds.has(m.id));
-    const emptyAffectedIds = Array.from(affectedMediaIds).filter(
-      (id) => !remainingMediaIds.has(id)
-    );
-
-    const mediaToDeleteIds: number[] = [];
-    for (const emptyId of emptyAffectedIds) {
-      const candidate = mediaMap.get(emptyId);
-      if (!candidate) continue;
-      const hasKeptSibling = mediaWithSources.some((other) => {
-        if (other.id === candidate.id) return false;
-        if (candidate.tmdbId && other.tmdbId && candidate.tmdbId === other.tmdbId) {
-          return true;
-        }
-        return (
-          other.mediaType === candidate.mediaType &&
-          other.normalizedTitle === candidate.normalizedTitle
-        );
-      });
-      if (hasKeptSibling) {
-        mediaToDeleteIds.push(candidate.id);
-      }
-    }
-
-    if (mediaToDeleteIds.length > 0) {
-      await db.delete(mediaItems).where(inArray(mediaItems.id, mediaToDeleteIds));
-      removedDuplicateMediaCount = mediaToDeleteIds.length;
-    }
-  }
-
-  if (deleteIds.length > 0 || removedDuplicateMediaCount > 0) {
-    invalidateCatalogCache();
-  }
-
-  return {
-    totalGroupsCleaned,
-    removedSourcesCount: deleteIds.length,
-    removedDuplicateMediaCount,
-  };
-}
-
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '6mb' }));
-
-  // Lightweight gzip compression for JSON API responses > 1KB
-  app.use('/api', (req, res, next) => {
-    const acceptEnc = String(req.headers['accept-encoding'] || '');
-    if (!acceptEnc.includes('gzip')) {
-      return next();
-    }
-    const origJson = res.json.bind(res);
-    res.json = ((body: unknown) => {
-      try {
-        const jsonStr = JSON.stringify(body);
-        if (jsonStr.length > 1024) {
-          const gz = zlib.gzipSync(jsonStr);
-          res.setHeader('Content-Encoding', 'gzip');
-          res.setHeader('Vary', 'Accept-Encoding');
-          res.setHeader('Content-Type', 'application/json; charset=utf-8');
-          return res.send(gz);
-        }
-      } catch {
-        // fallback to normal JSON
-      }
-      return origJson(body);
-    }) as typeof res.json;
-    next();
-  });
+  app.use(express.json({ limit: '4mb' }));
 
   // Serve uploaded files with byte-range streaming support
   app.use(
@@ -825,21 +436,156 @@ async function startServer() {
     })
   );
 
-  // Trigger lazy idempotent settings init + one-time background catalog audit
-  let seedInitDone = false;
-  let auditTriggered = false;
-  app.use('/api', async (_req, _res, next) => {
-    if (!seedInitDone) {
-      seedInitDone = true;
-      await ensureInitialSeed();
+  // ---------------------------------------------------------------------------
+  // IMAGE PROXY
+  // Provider image CDNs block hotlinking (HTTP 439) when the Referer is another
+  // site. We fetch them server-side with no Referer and cache the bytes, so
+  // posters/thumbnails load on our site and on third-party embeds.
+  // ---------------------------------------------------------------------------
+  const IMAGE_HOST_ALLOWLIST = new Set<string>([
+    'img.123pelicula.com',
+    'img.playspelis.com',
+    'img.321moviesfree.com',
+    'img.123flmsfree.com',
+    'img.dramasfree.com',
+    'img.solo-latino.com',
+    'img.cuevana19.com',
+    'img.cuevana4br.com',
+    'static.tvmaze.com',
+    'img.peliculaplay.com',
+    'img.flixlat.com',
+    'image.tmdb.org',
+    'media.themoviedb.org',
+  ]);
+  const IMAGE_HOST_SUFFIXES = ['tmdb.org', 'tvmaze.com'];
+
+  function isAllowedImageHost(hostname: string): boolean {
+    const h = hostname.toLowerCase();
+    if (IMAGE_HOST_ALLOWLIST.has(h)) return true;
+    return IMAGE_HOST_SUFFIXES.some((suffix) => h === suffix || h.endsWith(`.${suffix}`));
+  }
+
+  type ImageCacheEntry = { body: Buffer; type: string; at: number };
+  const imageCache = new Map<string, ImageCacheEntry>();
+  const IMAGE_CACHE_TTL = 1000 * 60 * 60 * 12;
+  const IMAGE_CACHE_MAX = 300;
+
+  app.get('/api/image', async (req: Request, res: Response) => {
+    const raw = String(req.query.u || '').trim();
+    if (!raw) {
+      return res.status(400).type('text/plain').send('Missing image URL');
     }
-    if (!auditTriggered) {
-      auditTriggered = true;
-      void (async () => {
-        await deduplicateGlobalVideoSources();
-        await auditAndRepairMisclassifiedCatalog();
-        await deduplicateGlobalVideoSources();
-      })().catch(() => {});
+
+    let target: URL;
+    try {
+      target = new URL(raw);
+    } catch {
+      return res.status(400).type('text/plain').send('Invalid image URL');
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+      return res.status(400).type('text/plain').send('Unsupported protocol');
+    }
+    if (!isAllowedImageHost(target.hostname)) {
+      return res.status(403).type('text/plain').send('Image host not allowed');
+    }
+
+    const cacheKey = target.toString();
+    const cached = imageCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < IMAGE_CACHE_TTL) {
+      res.setHeader('Content-Type', cached.type);
+      res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      return res.end(cached.body);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const upstream = await fetch(cacheKey, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        },
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+
+      if (!upstream.ok) {
+        return res
+          .status(upstream.status === 404 ? 404 : 502)
+          .type('text/plain')
+          .send('Image unavailable');
+      }
+
+      const type = (upstream.headers.get('content-type') || 'image/jpeg')
+        .split(';')[0]
+        .trim();
+      if (!type.startsWith('image/')) {
+        return res.status(415).type('text/plain').send('Not an image');
+      }
+
+      const body = Buffer.from(await upstream.arrayBuffer());
+      if (body.length === 0) {
+        return res.status(502).type('text/plain').send('Empty image');
+      }
+      if (body.length > 10 * 1024 * 1024) {
+        return res.status(413).type('text/plain').send('Image too large');
+      }
+
+      imageCache.set(cacheKey, { body, type, at: Date.now() });
+      if (imageCache.size > IMAGE_CACHE_MAX) {
+        const oldest = imageCache.keys().next().value;
+        if (oldest) imageCache.delete(oldest);
+      }
+
+      res.setHeader('Content-Type', type);
+      res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.end(body);
+    } catch {
+      return res.status(502).type('text/plain').send('Image fetch failed');
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // Trigger lazy idempotent settings init + backfill missing real covers once
+  let coversBackfilled = false;
+  app.use('/api', async (_req, _res, next) => {
+    await ensureInitialSeed();
+    if (!coversBackfilled && isTmdbConfigured()) {
+      coversBackfilled = true;
+      db.select()
+        .from(mediaItems)
+        .then(async (rows) => {
+          for (const row of rows) {
+            if (!row.posterUrl) {
+              const match = await enrichMediaMetadata({
+                title: row.title,
+                mediaType: row.mediaType as 'movie' | 'series' | 'anime',
+                tmdbId: row.tmdbId,
+                imdbId: row.imdbId,
+              });
+              if (match?.posterUrl) {
+                await db
+                  .update(mediaItems)
+                  .set({
+                    posterUrl: match.posterUrl,
+                    backdropUrl: row.backdropUrl || match.backdropUrl || '',
+                    tmdbId: row.tmdbId || match.tmdbId,
+                    imdbId: row.imdbId || match.imdbId,
+                    synopsis: row.synopsis || match.synopsis || '',
+                    releaseYear: row.releaseYear || match.releaseYear,
+                    updatedAt: new Date(),
+                  })
+                  .where(eq(mediaItems.id, row.id));
+              }
+            }
+          }
+        })
+        .catch(() => {});
     }
     next();
   });
@@ -968,64 +714,109 @@ async function startServer() {
       const q = String(req.query.q || '').trim();
       const mediaType = String(req.query.type || '').trim();
       const genre = String(req.query.genre || '').trim();
-      const cacheKey = `${q}|${mediaType}|${genre}`;
 
-      const cached = CATALOG_CACHE.get(cacheKey);
-      if (cached && cached.expiresAt > Date.now()) {
-        res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
-        return res.json(cached.payload);
+      const downloadSettings = await getSetting('downloads', {
+        globalEnabled: true,
+        tokenTtlMinutes: 15,
+      });
+
+      const items = await db
+        .select()
+        .from(mediaItems)
+        .where(
+          and(
+            eq(mediaItems.status, 'active'),
+            eq(mediaItems.visibility, 'public')
+          )
+        )
+        .orderBy(desc(mediaItems.createdAt));
+
+      const allSeasons = await db.select().from(seasons);
+      const allEpisodes = await db
+        .select()
+        .from(episodes)
+        .where(eq(episodes.isActive, true));
+
+      // Auto-backfill series/animes with < 3 episodes from TMDB if tmdbId exists
+      if (isTmdbConfigured()) {
+        for (const item of items) {
+          if ((item.mediaType === 'series' || item.mediaType === 'anime') && item.tmdbId) {
+            const itemEps = allEpisodes.filter((e) => e.mediaItemId === item.id);
+            if (itemEps.length < 3) {
+              try {
+                const details = await fetchTmdbDetailsWithSeasons(item.tmdbId, item.mediaType as 'series' | 'anime');
+                if (details && details.seasons && details.seasons.length > 0) {
+                  for (const s of details.seasons) {
+                    let [existingSeason] = await db
+                      .select()
+                      .from(seasons)
+                      .where(and(eq(seasons.mediaItemId, item.id), eq(seasons.seasonNumber, s.seasonNumber)))
+                      .limit(1);
+                    if (!existingSeason) {
+                      const [createdSeason] = await db
+                        .insert(seasons)
+                        .values({
+                          mediaItemId: item.id,
+                          seasonNumber: s.seasonNumber,
+                          title: s.title,
+                          synopsis: s.synopsis,
+                          posterUrl: s.posterUrl,
+                          downloadEnabled: true,
+                        })
+                        .returning();
+                      existingSeason = createdSeason;
+                    }
+                    if (s.episodes && s.episodes.length > 0) {
+                      for (const ep of s.episodes) {
+                        const [existingEp] = await db
+                          .select()
+                          .from(episodes)
+                          .where(
+                            and(
+                              eq(episodes.mediaItemId, item.id),
+                              eq(episodes.seasonNumber, s.seasonNumber),
+                              eq(episodes.episodeNumber, ep.episodeNumber)
+                            )
+                          )
+                          .limit(1);
+                        if (!existingEp) {
+                          await db.insert(episodes).values({
+                            mediaItemId: item.id,
+                            seasonId: existingSeason.id,
+                            seasonNumber: s.seasonNumber,
+                            episodeNumber: ep.episodeNumber,
+                            title: ep.title,
+                            synopsis: ep.synopsis,
+                            durationSeconds: ep.durationSeconds,
+                            thumbnailUrl: ep.thumbnailUrl,
+                            isActive: true,
+                            downloadEnabled: true,
+                            sortOrder: ep.episodeNumber,
+                          });
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch (e) {
+                console.warn('Auto-backfill series episodes warning:', e);
+              }
+            }
+          }
+        }
       }
 
-      const [downloadSettings, items, seasonCountsRows, episodeCountsRows, sourceCountsRows] =
-        await Promise.all([
-          getSetting('downloads', {
-            globalEnabled: true,
-            tokenTtlMinutes: 15,
-          }),
-          db
-            .select()
-            .from(mediaItems)
-            .where(
-              and(
-                eq(mediaItems.status, 'active'),
-                eq(mediaItems.visibility, 'public')
-              )
-            )
-            .orderBy(desc(mediaItems.createdAt)),
-          db
-            .select({
-              mediaItemId: seasons.mediaItemId,
-              count: sql<number>`count(distinct ${seasons.seasonNumber})::int`,
-            })
-            .from(seasons)
-            .groupBy(seasons.mediaItemId),
-          db
-            .select({
-              mediaItemId: episodes.mediaItemId,
-              count: sql<number>`count(distinct (${episodes.seasonNumber}::text || ':' || ${episodes.episodeNumber}::text))::int`,
-            })
-            .from(episodes)
-            .where(eq(episodes.isActive, true))
-            .groupBy(episodes.mediaItemId),
-          db
-            .select({
-              mediaItemId: videoSources.mediaItemId,
-              count: sql<number>`count(*)::int`,
-            })
-            .from(videoSources)
-            .where(eq(videoSources.isActive, true))
-            .groupBy(videoSources.mediaItemId),
-        ]);
+      // Refresh seasons and episodes after potential backfill
+      const refreshedSeasons = await db.select().from(seasons);
+      const refreshedEpisodes = await db
+        .select()
+        .from(episodes)
+        .where(eq(episodes.isActive, true));
 
-      const seasonCountMap = new Map(
-        seasonCountsRows.map((r) => [r.mediaItemId, Number(r.count || 0)])
-      );
-      const episodeCountMap = new Map(
-        episodeCountsRows.map((r) => [r.mediaItemId, Number(r.count || 0)])
-      );
-      const sourceCountMap = new Map(
-        sourceCountsRows.map((r) => [r.mediaItemId, Number(r.count || 0)])
-      );
+      const allSources = await db
+        .select()
+        .from(videoSources)
+        .where(eq(videoSources.isActive, true));
 
       const normQ = normalizeTitle(q);
       const filtered = items.filter((item) => {
@@ -1052,16 +843,16 @@ async function startServer() {
 
       const enriched = filtered
         .map((item) => {
-          const sourcesCount = sourceCountMap.get(item.id) || 0;
-          if (sourcesCount === 0) return null;
-          const fallbackPoster =
-            item.posterUrl ||
-            item.backdropUrl ||
-            'https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=500&auto=format&fit=crop&q=60';
-          const fallbackBackdrop =
-            item.backdropUrl ||
-            item.posterUrl ||
-            'https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=1280&auto=format&fit=crop&q=80';
+          const itemSeasons = refreshedSeasons.filter((s) => s.mediaItemId === item.id);
+          const itemEpisodes = refreshedEpisodes.filter((e) => e.mediaItemId === item.id);
+          const itemSources = allSources.filter((s) => s.mediaItemId === item.id);
+          const uniqueSeasonNums = new Set(itemSeasons.map((s) => s.seasonNumber));
+          itemEpisodes.forEach((e) => uniqueSeasonNums.add(e.seasonNumber));
+          const uniqueEpKeys = new Set(
+            itemEpisodes.map((e) => `${e.seasonNumber}:${e.episodeNumber}`)
+          );
+          const fallbackPoster = item.posterUrl || item.backdropUrl || 'https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=500&auto=format&fit=crop&q=60';
+          const fallbackBackdrop = item.backdropUrl || item.posterUrl || 'https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=1280&auto=format&fit=crop&q=80';
           const cleanItemSynopsis =
             item.synopsis &&
             !/adicionado via (lote|motor)|leitor inteligente vagaplay|sinopse temporariamente indisponível/i.test(
@@ -1074,38 +865,29 @@ async function startServer() {
             synopsis: cleanItemSynopsis,
             posterUrl: fallbackPoster,
             backdropUrl: fallbackBackdrop,
-            seasonsCount: seasonCountMap.get(item.id) || 0,
-            episodesCount: episodeCountMap.get(item.id) || 0,
-            sourcesCount,
-            hasPlayableSource: true,
+            seasonsCount: uniqueSeasonNums.size,
+            episodesCount: uniqueEpKeys.size,
+            sourcesCount: itemSources.length,
+            hasPlayableSource: itemSources.length > 0,
           };
         })
-        .filter((x): x is NonNullable<typeof x> => x !== null);
+        .filter((item) => item.sourcesCount > 0);
 
       const seenKeys = new Set<string>();
       const uniqueEnriched = [];
       for (const item of enriched) {
-        const key = item.tmdbId
-          ? `${item.mediaType}:tmdb:${item.tmdbId}`
-          : `${item.mediaType}:title:${item.normalizedTitle}`;
+        const key = item.tmdbId ? `tmdb:${item.tmdbId}` : `title:${item.normalizedTitle}`;
         if (!seenKeys.has(key)) {
           seenKeys.add(key);
           uniqueEnriched.push(item);
         }
       }
 
-      const payload = {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
         items: uniqueEnriched,
         globalDownloadsEnabled: downloadSettings.globalEnabled,
-      };
-
-      CATALOG_CACHE.set(cacheKey, {
-        payload,
-        expiresAt: Date.now() + 60 * 1000,
       });
-
-      res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
-      res.json(payload);
     } catch (error) {
       console.error('Failed to fetch catalog:', error);
       res.status(500).json({ error: 'Erro ao carregar catálogo.' });
@@ -1185,23 +967,9 @@ async function startServer() {
         )
         .orderBy(asc(episodes.seasonNumber), asc(episodes.episodeNumber), asc(episodes.id));
 
-      const needsEpisodeMetaEnrich =
-        !TMDB_EPISODE_ENRICHED_MEDIA_IDS.has(currentItem.id) &&
-        (rawEpisodes.length < 3 ||
-          rawEpisodes.some(
-            (e) =>
-              !e.thumbnailUrl ||
-              /^(?:epis[oó]dio|cap[ií]tulo|ep\.?)\s*\d*$/i.test((e.title || '').trim())
-          ));
-
-      if (
-        (currentItem.mediaType === 'series' || currentItem.mediaType === 'anime') &&
-        currentItem.tmdbId &&
-        needsEpisodeMetaEnrich
-      ) {
-        TMDB_EPISODE_ENRICHED_MEDIA_IDS.add(currentItem.id);
-        const backfilled = await backfillSeriesEpisodesFromTmdb(currentItem);
-        if (backfilled) {
+      if (currentItem.mediaType !== 'movie' && rawEpisodes.length > 0) {
+        const enriched = await enrichEpisodeMetadataIfNeeded(currentItem, rawEpisodes);
+        if (enriched) {
           rawSeasons = await db
             .select()
             .from(seasons)
@@ -1310,11 +1078,43 @@ async function startServer() {
         (a, b) => a.seasonNumber - b.seasonNumber
       );
 
-      const itemSources = rawSources.map((src) => ({
+      let itemSources = rawSources.map((src) => ({
         ...src,
         seasonId: src.seasonId ? seasonIdRedirect.get(src.seasonId) || src.seasonId : null,
         episodeId: src.episodeId ? episodeIdRedirect.get(src.episodeId) || src.episodeId : null,
       }));
+
+      // If a series/anime has multiple episodes in a season, and a single source was mistakenly locked to Ep1 without an episode-specific URL marker, promote it to season-level so all episodes play
+      if (
+        (currentItem.mediaType === 'series' || currentItem.mediaType === 'anime') &&
+        itemEpisodes.length > 1
+      ) {
+        for (const season of itemSeasons) {
+          const epsInSeason = itemEpisodes.filter((e) => e.seasonNumber === season.seasonNumber);
+          if (epsInSeason.length <= 1) continue;
+          const epIdsInSeason = new Set(epsInSeason.map((e) => e.id));
+          const seasonScopedSources = itemSources.filter(
+            (s) => s.seasonId === season.id || (s.episodeId && epIdsInSeason.has(s.episodeId))
+          );
+          const epsWithOwnSources = new Set(
+            seasonScopedSources.map((s) => s.episodeId).filter(Boolean)
+          );
+          if (epsWithOwnSources.size === 1 && seasonScopedSources.length === 1) {
+            const lone = seasonScopedSources[0];
+            const urlAnalysis = analyzeSourceLink(lone.url);
+            const urlPattern = detectSeasonEpisodePattern(lone.url);
+            if (!urlAnalysis.detectedEpisode && !urlPattern.hasSequentialPattern) {
+              await db
+                .update(videoSources)
+                .set({ seasonId: season.id, episodeId: null, updatedAt: new Date() })
+                .where(eq(videoSources.id, lone.id));
+              itemSources = itemSources.map((s) =>
+                s.id === lone.id ? { ...s, seasonId: season.id, episodeId: null } : s
+              );
+            }
+          }
+        }
+      }
 
       const cleanItemSynopsis =
         currentItem.synopsis &&
@@ -1335,14 +1135,6 @@ async function startServer() {
             : '',
       }));
 
-      const playerSettings = await getSetting('player', {
-        activeSkin: 'vagaplay',
-      });
-      const activePlayerSkin =
-        playerSettings.activeSkin === 'cinema-hybrid'
-          ? 'cinema-hybrid'
-          : 'vagaplay';
-
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         item: { ...currentItem, synopsis: cleanItemSynopsis },
@@ -1350,7 +1142,6 @@ async function startServer() {
         episodes: sanitizedEpisodes,
         sources: itemSources,
         globalDownloadsEnabled: downloadSettings.globalEnabled,
-        activePlayerSkin,
       });
     } catch (error) {
       console.error('Failed to fetch catalog item:', error);
@@ -1451,15 +1242,15 @@ async function startServer() {
       const reqSeason = Number(req.query.season);
       const reqEpisode = Number(req.query.episode);
       let targetUrl = source.url;
-      let resolvedDynamicEpisode = true;
       if (
         Number.isFinite(reqSeason) &&
         reqSeason > 0 &&
         Number.isFinite(reqEpisode) &&
         reqEpisode > 0 &&
-        source.episodeId === null
+        (source.episodeId === null ||
+          (!analyzeSourceLink(source.url).detectedEpisode &&
+            !detectSeasonEpisodePattern(source.url).hasSequentialPattern))
       ) {
-        resolvedDynamicEpisode = false;
         const pattern = detectSeasonEpisodePattern(source.url);
         if (pattern.hasSequentialPattern && pattern.patternTemplate) {
           targetUrl = buildUrlFromPattern(
@@ -1468,44 +1259,18 @@ async function startServer() {
             reqEpisode,
             pattern.episodePadding
           );
-          resolvedDynamicEpisode = true;
         } else {
           try {
-            let pageMeta = await extractPageMetadata(source.url);
-            if (
-              pageMeta &&
-              pageMeta.seasonNumber &&
-              pageMeta.seasonNumber !== reqSeason &&
-              pageMeta.availableSeasons?.length > 0
-            ) {
-              const targetSeasonEntry = pageMeta.availableSeasons.find(
-                (s) => s.seasonNumber === reqSeason
-              );
-              if (targetSeasonEntry?.url) {
-                const seasonMeta = await extractPageMetadata(targetSeasonEntry.url);
-                if (seasonMeta) pageMeta = seasonMeta;
-              }
-            }
+            const pageMeta = await extractPageMetadata(source.url);
             const matchedEp = pageMeta?.episodes?.find(
-              (ep) =>
-                ep.episodeNumber === reqEpisode &&
-                (!ep.seasonNumber || ep.seasonNumber === reqSeason)
+              (ep) => ep.episodeNumber === reqEpisode
             );
             if (matchedEp?.url) {
               targetUrl = matchedEp.url;
-              resolvedDynamicEpisode = true;
             }
           } catch {
-            // keep unresolved
+            // fallback to original source.url
           }
-        }
-        if (!resolvedDynamicEpisode && reqEpisode > 1) {
-          return res.json({
-            playable: false,
-            type: 'blocked',
-            frameBlocked: true,
-            reason: `Episódio ${reqEpisode} não encontrado nesta fonte.`,
-          });
         }
       }
 
@@ -1579,25 +1344,9 @@ async function startServer() {
           );
         } else {
           try {
-            let pageMeta = await extractPageMetadata(source.url);
-            if (
-              pageMeta &&
-              pageMeta.seasonNumber &&
-              pageMeta.seasonNumber !== reqSeason &&
-              pageMeta.availableSeasons?.length > 0
-            ) {
-              const targetSeasonEntry = pageMeta.availableSeasons.find(
-                (s) => s.seasonNumber === reqSeason
-              );
-              if (targetSeasonEntry?.url) {
-                const seasonMeta = await extractPageMetadata(targetSeasonEntry.url);
-                if (seasonMeta) pageMeta = seasonMeta;
-              }
-            }
+            const pageMeta = await extractPageMetadata(source.url);
             const matchedEp = pageMeta?.episodes?.find(
-              (ep) =>
-                ep.episodeNumber === reqEpisode &&
-                (!ep.seasonNumber || ep.seasonNumber === reqSeason)
+              (ep) => ep.episodeNumber === reqEpisode
             );
             if (matchedEp?.url) targetUrl = matchedEp.url;
           } catch {
@@ -1801,23 +1550,15 @@ async function startServer() {
     });
   });
 
-  app.get('/api/player-config', async (_req: Request, res: Response) => {
-    const playerSettings = await getSetting('player', {
-      activeSkin: 'vagaplay',
-    });
-    const activePlayerSkin =
-      playerSettings.activeSkin === 'cinema-hybrid'
-        ? 'cinema-hybrid'
-        : 'vagaplay';
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ activePlayerSkin });
-  });
-
   app.get('/api/embed/resolve', async (req: Request, res: Response) => {
     try {
       const rawId = String(req.query.id || '').trim();
       const seasonParam = req.query.season ? Number(req.query.season) : null;
       const episodeParam = req.query.episode ? Number(req.query.episode) : null;
+      const requestedType =
+        req.query.type === 'movie' || req.query.type === 'series'
+          ? (req.query.type as 'movie' | 'series')
+          : null;
 
       if (!rawId) {
         return res.status(400).json({
@@ -1845,11 +1586,78 @@ async function startServer() {
           and(
             isImdb
               ? eq(mediaItems.imdbId, rawId.toLowerCase())
-              : eq(mediaItems.tmdbId, Number(rawId)),
+              : or(eq(mediaItems.tmdbId, Number(rawId)), eq(mediaItems.id, Number(rawId))),
             eq(mediaItems.status, 'active')
           )
         )
         .limit(1);
+
+      // A raw numeric id may be an episode id (e.g. /serie/7256). Resolve the
+      // parent series so integrations can paste any id shown in our admin.
+      let episodeById: typeof episodes.$inferSelect | null = null;
+      if (rows.length === 0 && isTmdb) {
+        const epRows = await db
+          .select()
+          .from(episodes)
+          .where(eq(episodes.id, Number(rawId)))
+          .limit(1);
+        if (epRows.length > 0) {
+          const parentRows = await db
+            .select()
+            .from(mediaItems)
+            .where(
+              and(
+                eq(mediaItems.id, epRows[0].mediaItemId),
+                eq(mediaItems.status, 'active')
+              )
+            )
+            .limit(1);
+          if (parentRows.length > 0 && parentRows[0].visibility !== 'private') {
+            episodeById = epRows[0];
+            rows.push(parentRows[0]);
+          }
+        }
+      }
+
+      // Not stored locally? When a TMDB key is configured, resolve the id to a
+      // title and match a title we already host. This makes raw TMDB ids work
+      // even for items imported before the tmdb_id column was populated.
+      if (rows.length === 0 && isTmdb && isTmdbConfigured()) {
+        try {
+          const identity = await lookupTmdbTitleById(Number(rawId), requestedType);
+          if (identity) {
+            const localRows = await db
+              .select()
+              .from(mediaItems)
+              .where(eq(mediaItems.status, 'active'));
+            const normTitle = normalizeTitle(identity.title);
+            const normOriginal = normalizeTitle(identity.originalTitle);
+            const match = localRows.find((candidate) => {
+              if (candidate.visibility === 'private') return false;
+              const candidateTitle = normalizeTitle(candidate.title);
+              const candidateOriginal = normalizeTitle(candidate.originalTitle || '');
+              return (
+                candidateTitle === normTitle ||
+                candidateTitle === normOriginal ||
+                (normOriginal && candidateOriginal === normOriginal) ||
+                (candidateOriginal && candidateOriginal === normTitle)
+              );
+            });
+            if (match) {
+              if (!match.tmdbId) {
+                await db
+                  .update(mediaItems)
+                  .set({ tmdbId: Number(rawId), updatedAt: new Date() })
+                  .where(eq(mediaItems.id, match.id));
+                match.tmdbId = Number(rawId);
+              }
+              rows.push(match);
+            }
+          }
+        } catch (error) {
+          console.warn('TMDB id lookup warning:', error);
+        }
+      }
 
       if (rows.length === 0 || rows[0].visibility === 'private') {
         return res.status(404).json({
@@ -1861,9 +1669,19 @@ async function startServer() {
       }
 
       const media = rows[0];
-      let targetEpisode = null;
 
+      // Fill real episode titles/stills before selecting the target episode.
       if (media.mediaType !== 'movie') {
+        const currentEpisodes = await db
+          .select()
+          .from(episodes)
+          .where(eq(episodes.mediaItemId, media.id));
+        await enrichEpisodeMetadataIfNeeded(media, currentEpisodes);
+      }
+
+      let targetEpisode = episodeById;
+
+      if (!targetEpisode && media.mediaType !== 'movie') {
         if (!seasonParam || !episodeParam) {
           // Pick first active episode if none specified, or require season/ep
           const firstEps = await db
@@ -1941,27 +1759,28 @@ async function startServer() {
         });
       }
 
-      const playerSettings = await getSetting('player', {
-        activeSkin: 'vagaplay',
-      });
-      const activePlayerSkin =
-        playerSettings.activeSkin === 'cinema-hybrid'
-          ? 'cinema-hybrid'
-          : 'vagaplay';
+      const proxyBase = `${req.protocol}://${req.get('host')}`;
+      const proxyImageUrl = (value?: string | null): string | null => {
+        if (!value) return null;
+        const raw = String(value).trim();
+        if (!raw) return null;
+        if (!/^https?:\/\//i.test(raw)) return raw;
+        return `${proxyBase}/api/image?u=${encodeURIComponent(raw)}`;
+      };
 
-      res.setHeader('Cache-Control', 'no-store');
       res.json({
         available: true,
-        identifierType: isImdb ? 'imdb' : 'tmdb',
-        activePlayerSkin,
+        identifierType: isImdb ? 'imdb' : (media.tmdbId ? 'tmdb' : 'library'),
+        mediaType: media.mediaType,
+        isSeries: media.mediaType !== 'movie',
         media: {
           id: media.id,
           slug: media.slug,
           title: media.title,
           mediaType: media.mediaType,
           releaseYear: media.releaseYear,
-          posterUrl: media.posterUrl,
-          backdropUrl: media.backdropUrl,
+          posterUrl: proxyImageUrl(media.posterUrl),
+          backdropUrl: proxyImageUrl(media.backdropUrl),
           tmdbId: media.tmdbId,
           imdbId: media.imdbId,
         },
@@ -1971,6 +1790,7 @@ async function startServer() {
               seasonNumber: targetEpisode.seasonNumber,
               episodeNumber: targetEpisode.episodeNumber,
               title: targetEpisode.title,
+              thumbnailUrl: proxyImageUrl(targetEpisode.thumbnailUrl),
             }
           : null,
         sources,
@@ -2190,11 +2010,7 @@ async function startServer() {
       }
 
       const title = String(req.body?.title || '').trim();
-      const rawMediaType = String(req.body?.mediaType || 'movie').toLowerCase().trim();
-      const mediaType =
-        rawMediaType === 'series' || rawMediaType === 'anime'
-          ? rawMediaType
-          : 'movie';
+      const mediaType = String(req.body?.mediaType || 'movie');
       const releaseYear = req.body?.releaseYear
         ? Number(req.body.releaseYear)
         : null;
@@ -2347,20 +2163,10 @@ async function startServer() {
         priority: ad.priority,
       }));
 
-      const adsSettings = await getSetting('ads', {
-        playerAdCooldownSeconds: 30,
-      });
-      const rawCooldown = Number(adsSettings.playerAdCooldownSeconds);
-      const playerAdCooldownSeconds =
-        Number.isFinite(rawCooldown) && rawCooldown >= 1
-          ? Math.min(3600, Math.round(rawCooldown))
-          : 30;
-
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({ ads: safeAds, playerAdCooldownSeconds });
+      res.json({ ads: safeAds });
     } catch (error) {
       console.error('Public ads error:', error);
-      res.status(500).json({ ads: [], playerAdCooldownSeconds: 30 });
+      res.status(500).json({ ads: [] });
     }
   });
 
@@ -2614,7 +2420,6 @@ async function startServer() {
             );
         }
 
-        invalidateCatalogCache();
         res.status(201).json({ item: created });
       } catch (error) {
         console.error('Create media error:', error);
@@ -2720,7 +2525,6 @@ async function startServer() {
             .where(eq(contentRequests.linkedMediaId, updated.id));
         }
 
-        invalidateCatalogCache();
         res.json({ item: updated });
       } catch (error) {
         console.error('Update media error:', error);
@@ -2736,7 +2540,6 @@ async function startServer() {
       try {
         const id = Number(req.params.id);
         await db.delete(mediaItems).where(eq(mediaItems.id, id));
-        invalidateCatalogCache();
         res.json({ deleted: true });
       } catch (error) {
         console.error('Delete media error:', error);
@@ -2785,7 +2588,6 @@ async function startServer() {
           })
           .returning();
 
-        invalidateCatalogCache();
         res.status(201).json({ season: created });
       } catch (error) {
         console.error('Create season error:', error);
@@ -2848,7 +2650,6 @@ async function startServer() {
           })
           .returning();
 
-        invalidateCatalogCache();
         res.status(201).json({ episode: created });
       } catch (error) {
         console.error('Create episode error:', error);
@@ -2901,7 +2702,6 @@ async function startServer() {
           .where(eq(episodes.id, id))
           .returning();
 
-        invalidateCatalogCache();
         res.json({ episode: updated });
       } catch (error) {
         console.error('Update episode error:', error);
@@ -2917,7 +2717,6 @@ async function startServer() {
       try {
         const id = Number(req.params.id);
         await db.delete(episodes).where(eq(episodes.id, id));
-        invalidateCatalogCache();
         res.json({ deleted: true });
       } catch (error) {
         console.error('Delete episode error:', error);
@@ -3009,39 +2808,11 @@ async function startServer() {
           }
         }
 
-        // Check global duplicate source URL across the entire site
-        const globalKey = canonicalSourceKey(analysis.normalizedUrl);
-        const existingSources = globalKey
-          ? await db
-              .select()
-              .from(videoSources)
-              .where(
-                or(
-                  eq(videoSources.normalizedUrl, analysis.normalizedUrl),
-                  sql`lower(${videoSources.normalizedUrl}) = ${globalKey}`
-                )
-              )
-          : [];
-        const firstGlobalDup = existingSources[0] || null;
-        let alreadyExistsOnSite: {
-          sourceId: number;
-          mediaItemId: number;
-          mediaTitle: string;
-          url: string;
-        } | null = null;
-        if (firstGlobalDup) {
-          const [dupMedia] = await db
-            .select({ title: mediaItems.title })
-            .from(mediaItems)
-            .where(eq(mediaItems.id, firstGlobalDup.mediaItemId))
-            .limit(1);
-          alreadyExistsOnSite = {
-            sourceId: firstGlobalDup.id,
-            mediaItemId: firstGlobalDup.mediaItemId,
-            mediaTitle: dupMedia?.title || `Conteúdo #${firstGlobalDup.mediaItemId}`,
-            url: firstGlobalDup.url,
-          };
-        }
+        // Check duplicate source URL in database
+        const existingSources = await db
+          .select()
+          .from(videoSources)
+          .where(eq(videoSources.normalizedUrl, analysis.normalizedUrl));
 
         // Attempt metadata matching
         let metadataMatches: Awaited<ReturnType<typeof searchMetadata>> = {
@@ -3063,61 +2834,12 @@ async function startServer() {
           );
         }
 
-        // Identify existing media in library (matching Season 2/3 of an already-registered series cleanly!)
-        const allMediaRows = await db.select().from(mediaItems);
-        const rawTitleForMatch =
-          metadataMatches.results?.[0]?.title ||
-          pageMetadata?.title ||
-          analysis.inferredTitle ||
-          '';
-        const cleanedSeries = cleanSeriesTitle(rawTitleForMatch);
-        const normFull = normalizeTitle(rawTitleForMatch);
-        const normCleanSeries = normalizeTitle(cleanedSeries);
-        const candidateTmdbId =
-          analysis.detectedTmdbId || metadataMatches.results?.[0]?.tmdbId || null;
-        const candidateType =
-          analysis.detectedMediaType ||
-          metadataMatches.results?.[0]?.mediaType ||
-          'movie';
-
-        const matchedExistingMedia =
-          allMediaRows.find((m) => {
-            const sameSide =
-              candidateType === 'movie'
-                ? m.mediaType === 'movie'
-                : m.mediaType !== 'movie';
-            if (!sameSide) return false;
-            if (candidateTmdbId && m.tmdbId && m.tmdbId === candidateTmdbId) {
-              return true;
-            }
-            if (normFull && m.normalizedTitle === normFull) {
-              return true;
-            }
-            if (
-              candidateType !== 'movie' &&
-              normCleanSeries &&
-              (m.normalizedTitle === normCleanSeries ||
-                normalizeTitle(cleanSeriesTitle(m.title)) === normCleanSeries)
-            ) {
-              return true;
-            }
-            return false;
-          }) || null;
-
         res.json({
           analysis,
           pattern,
           probe,
           existingDuplicates: existingSources,
-          alreadyExistsOnSite,
           metadataMatches: metadataMatches.results,
-          matchedExistingMedia: matchedExistingMedia
-            ? {
-                id: matchedExistingMedia.id,
-                title: matchedExistingMedia.title,
-                mediaType: matchedExistingMedia.mediaType,
-              }
-            : null,
           pageMetadata,
           tmdbConfigured: metadataMatches.tmdbConfigured,
         });
@@ -3211,7 +2933,6 @@ async function startServer() {
           .from(videoSources)
           .orderBy(desc(videoSources.createdAt));
         const media = await db.select().from(mediaItems);
-        const allSeasons = await db.select().from(seasons);
         const eps = await db.select().from(episodes);
         const history = await db
           .select()
@@ -3219,32 +2940,16 @@ async function startServer() {
           .orderBy(desc(sourceHistory.createdAt))
           .limit(50);
 
-        const mediaMap = new Map(media.map((m) => [m.id, m]));
-        const seasonMap = new Map(allSeasons.map((sn) => [sn.id, sn]));
-        const epMap = new Map(eps.map((e) => [e.id, e]));
-
         const enriched = sources.map((s) => {
-          const matchedMedia = mediaMap.get(s.mediaItemId);
-          const matchedEp = s.episodeId ? epMap.get(s.episodeId) || null : null;
-          const matchedSeason = s.seasonId
-            ? seasonMap.get(s.seasonId) || null
-            : matchedEp?.seasonId
-              ? seasonMap.get(matchedEp.seasonId) || null
-              : null;
+          const matchedMedia = media.find((m) => m.id === s.mediaItemId);
           return {
             ...s,
             mediaTitle: matchedMedia?.title || 'Desconhecido',
             mediaType: matchedMedia?.mediaType || 'movie',
             mediaStatus: matchedMedia?.status || 'active',
-            mediaPosterUrl: matchedMedia?.posterUrl || '',
-            seasonInfo: matchedSeason
-              ? {
-                  id: matchedSeason.id,
-                  seasonNumber: matchedSeason.seasonNumber,
-                  title: matchedSeason.title,
-                }
+            episodeInfo: s.episodeId
+              ? eps.find((e) => e.id === s.episodeId) || null
               : null,
-            episodeInfo: matchedEp,
           };
         });
 
@@ -3277,15 +2982,6 @@ async function startServer() {
           return res.status(400).json({ error: 'URL da fonte inválido.' });
         }
 
-        const directDuplicate = await findGlobalDuplicateSource(rawUrl);
-        if (directDuplicate) {
-          return res.status(409).json({
-            error: `Este link já existe no site (em "${directDuplicate.mediaTitle}"). Não é permitido adicionar links repetidos.`,
-            duplicate: directDuplicate.source,
-            existingMediaTitle: directDuplicate.mediaTitle,
-          });
-        }
-
         const quality = String(req.body?.quality || analysis.detectedQuality);
         const language = String(req.body?.language || analysis.detectedLanguage);
         const audioType = String(
@@ -3304,7 +3000,6 @@ async function startServer() {
 
         // If adding a series/anime link without explicit episodeId, automatically discover & expand ALL episodes
         let expandedEpisodesCount = 0;
-        let skippedExpandedDuplicates = 0;
         if (
           media &&
           (media.mediaType === 'series' || media.mediaType === 'anime') &&
@@ -3318,35 +3013,7 @@ async function startServer() {
             ? await extractPageMetadata(rawUrl)
             : null;
 
-          if (pageMeta && pageMeta.episodes && pageMeta.episodes.length >= 1) {
-            const collectedEpisodes = [...pageMeta.episodes];
-            const urlHasExplicitSeasonOrEp =
-              /(?:season|temporada)[-_ ]?\d+/i.test(rawUrl) ||
-              /\/\d{1,4}\/?$/.test(rawUrl) ||
-              /[sS]\d{1,2}[._-]?[eE]\d{1,4}/.test(rawUrl);
-            if (
-              !urlHasExplicitSeasonOrEp &&
-              pageMeta.availableSeasons &&
-              pageMeta.availableSeasons.length > 1
-            ) {
-              for (const avSeason of pageMeta.availableSeasons.slice(0, 20)) {
-                if (avSeason.seasonNumber === (pageMeta.seasonNumber || 1)) {
-                  continue;
-                }
-                const sMeta = await extractPageMetadata(avSeason.url).catch(
-                  () => null
-                );
-                if (sMeta?.episodes?.length) {
-                  for (const sEp of sMeta.episodes) {
-                    collectedEpisodes.push({
-                      ...sEp,
-                      seasonNumber: sEp.seasonNumber || avSeason.seasonNumber,
-                    });
-                  }
-                }
-              }
-            }
-
+          if (pageMeta && pageMeta.episodes && pageMeta.episodes.length > 1) {
             const targetSeasonNum =
               pageMeta.seasonNumber || analysis.detectedSeason || 1;
 
@@ -3375,7 +3042,7 @@ async function startServer() {
 
             let firstCreatedSource: typeof videoSources.$inferSelect | null = null;
 
-            for (const discEp of collectedEpisodes) {
+            for (const discEp of pageMeta.episodes) {
               const epSeasonNum = discEp.seasonNumber || targetSeasonNum;
               let epSeason = season;
               if (epSeasonNum !== season.seasonNumber) {
@@ -3440,9 +3107,19 @@ async function startServer() {
               }
 
               const epAnalysis = analyzeSourceLink(discEp.url);
-              const globalEpDup = await findGlobalDuplicateSource(discEp.url);
+              const existingEpDup = await db
+                .select()
+                .from(videoSources)
+                .where(
+                  and(
+                    eq(videoSources.mediaItemId, mediaItemId),
+                    eq(videoSources.episodeId, epRow.id),
+                    eq(videoSources.normalizedUrl, epAnalysis.normalizedUrl)
+                  )
+                )
+                .limit(1);
 
-              if (!globalEpDup) {
+              if (existingEpDup.length === 0) {
                 const [createdEpSrc] = await db
                   .insert(videoSources)
                   .values({
@@ -3471,8 +3148,6 @@ async function startServer() {
                   .returning();
                 if (!firstCreatedSource) firstCreatedSource = createdEpSrc;
                 expandedEpisodesCount++;
-              } else {
-                skippedExpandedDuplicates++;
               }
             }
 
@@ -3484,17 +3159,9 @@ async function startServer() {
                   and(eq(mediaItems.id, mediaItemId), eq(mediaItems.status, 'draft'))
                 );
               await resolvePendingRequestsForMedia(mediaItemId);
-              invalidateCatalogCache();
               return res.status(201).json({
                 source: firstCreatedSource,
                 expandedEpisodesCount,
-                skippedDuplicatesCount: skippedExpandedDuplicates,
-              });
-            }
-
-            if (skippedExpandedDuplicates > 0) {
-              return res.status(409).json({
-                error: `Todos os ${skippedExpandedDuplicates} episódio(s) encontrados neste link já existem no site. Não é permitido adicionar links repetidos.`,
               });
             }
           }
@@ -3561,72 +3228,70 @@ async function startServer() {
               episodeId = epRow.id;
             }
           } else {
-            // Ensure at least Season 1 + Episode 1 exist, and bind non-template single link to Ep 1 so Ep 2+ never repeats Ep 1
-            let [s1] = await db
-              .select()
-              .from(seasons)
-              .where(
-                and(
-                  eq(seasons.mediaItemId, mediaItemId),
-                  eq(seasons.seasonNumber, 1)
-                )
-              )
-              .limit(1);
-            if (!s1) {
-              [s1] = await db
-                .insert(seasons)
-                .values({
-                  mediaItemId,
-                  seasonNumber: 1,
-                  title: 'Temporada 1',
-                  posterUrl: media.posterUrl || '',
-                  downloadEnabled: true,
-                })
-                .returning();
-            }
-            seasonId = seasonId || s1.id;
-
-            let [ep1] = await db
+            // Ensure at least Season 1 + Episode 1 exist if TMDB didn't create any episodes, while keeping episodeId = null so all episodes share this series/season link
+            const existingEps = await db
               .select()
               .from(episodes)
-              .where(
-                and(
-                  eq(episodes.seasonId, s1.id),
-                  eq(episodes.episodeNumber, 1)
-                )
-              )
+              .where(eq(episodes.mediaItemId, mediaItemId))
               .limit(1);
-            if (!ep1) {
-              [ep1] = await db
-                .insert(episodes)
-                .values({
-                  mediaItemId,
-                  seasonId: s1.id,
-                  seasonNumber: 1,
-                  episodeNumber: 1,
-                  title: 'Episódio 1',
-                  synopsis: '',
-                  thumbnailUrl: media.backdropUrl || media.posterUrl || '',
-                  isActive: true,
-                  downloadEnabled: true,
-                  sortOrder: 1,
-                })
-                .returning();
+            if (existingEps.length === 0) {
+              let [s1] = await db
+                .select()
+                .from(seasons)
+                .where(
+                  and(
+                    eq(seasons.mediaItemId, mediaItemId),
+                    eq(seasons.seasonNumber, 1)
+                  )
+                )
+                .limit(1);
+              if (!s1) {
+                [s1] = await db
+                  .insert(seasons)
+                  .values({
+                    mediaItemId,
+                    seasonNumber: 1,
+                    title: 'Temporada 1',
+                    posterUrl: media.posterUrl || '',
+                    downloadEnabled: true,
+                  })
+                  .returning();
+              }
+              await db.insert(episodes).values({
+                mediaItemId,
+                seasonId: s1.id,
+                seasonNumber: 1,
+                episodeNumber: 1,
+                title: 'Episódio 1',
+                synopsis: '',
+                thumbnailUrl: media.backdropUrl || media.posterUrl || '',
+                isActive: true,
+                downloadEnabled: true,
+                sortOrder: 1,
+              });
             }
-            episodeId =
-              rawUrl.includes('{episode}') || rawUrl.includes('{ep}')
-                ? null
-                : ep1.id;
           }
         }
 
-        // Global anti-duplication check: never allow a link that already exists anywhere on the site
-        const globalDuplicate = await findGlobalDuplicateSource(rawUrl);
-        if (globalDuplicate) {
+        // Antiduplication check: block exact duplicate for same content/episode + normalized URL
+        const existing = await db
+          .select()
+          .from(videoSources)
+          .where(
+            and(
+              eq(videoSources.mediaItemId, mediaItemId),
+              eq(videoSources.normalizedUrl, analysis.normalizedUrl)
+            )
+          );
+
+        const realDuplicate = existing.find(
+          (src) => (src.episodeId ?? null) === (episodeId ?? null)
+        );
+        if (realDuplicate) {
           return res.status(409).json({
-            error: `Este link já existe no site (em "${globalDuplicate.mediaTitle}"). Não é permitido adicionar links repetidos.`,
-            duplicate: globalDuplicate.source,
-            existingMediaTitle: globalDuplicate.mediaTitle,
+            error:
+              'Esta fonte (URL normalizado) já está registada para este filme/episódio.',
+            duplicate: realDuplicate,
           });
         }
 
@@ -3689,177 +3354,10 @@ async function startServer() {
           },
         });
 
-        invalidateCatalogCache();
         res.status(201).json({ source: created, expandedEpisodesCount });
       } catch (error) {
         console.error('Create source error:', error);
         res.status(500).json({ error: 'Erro ao adicionar fonte.' });
-      }
-    }
-  );
-
-  app.post(
-    '/api/admin/catalog/audit-types',
-    requireAdmin,
-    async (_req: AuthRequest, res: Response) => {
-      try {
-        const result = await auditAndRepairMisclassifiedCatalog();
-        res.json({ ok: true, ...result });
-      } catch (error) {
-        console.error('Audit catalog types error:', error);
-        res.status(500).json({ error: 'Erro ao auditar tipos do catálogo.' });
-      }
-    }
-  );
-
-  app.post(
-    '/api/admin/sources/inspect-links',
-    requireAdmin,
-    async (req: AuthRequest, res: Response) => {
-      try {
-        const rawLinks = Array.isArray(req.body?.links) ? req.body.links : [];
-        const preferredType = req.body?.mediaType
-          ? String(req.body.mediaType)
-          : undefined;
-        const cleanLinks = rawLinks
-          .map((l: unknown) => String(l || '').trim())
-          .filter(Boolean);
-
-        if (cleanLinks.length === 0) {
-          return res.json({
-            items: [],
-            totalEpisodesDetected: 0,
-            seasonsSummary: [],
-          });
-        }
-
-        const inspectSingleLink = async (url: string) => {
-          const analysis = analyzeSourceLink(url);
-          const pattern = detectSeasonEpisodePattern(url);
-          const pageMeta =
-            analysis.isValidUrl && !analysis.isLocalUpload
-              ? await extractPageMetadata(url).catch(() => null)
-              : null;
-
-          const isMovieMode = preferredType === 'movie';
-          const collectedEpisodes = !isMovieMode && pageMeta?.episodes
-            ? [...pageMeta.episodes]
-            : [];
-
-          const urlHasExplicitSeasonOrEp =
-            /(?:season|temporada)[-_ ]?\d+/i.test(url) ||
-            /\/\d{1,4}\/?$/.test(url) ||
-            /[sS]\d{1,2}[._-]?[eE]\d{1,4}/.test(url);
-
-          if (
-            !isMovieMode &&
-            !urlHasExplicitSeasonOrEp &&
-            pageMeta?.availableSeasons &&
-            pageMeta.availableSeasons.length > 1
-          ) {
-            for (const avSeason of pageMeta.availableSeasons.slice(0, 20)) {
-              if (avSeason.seasonNumber === (pageMeta.seasonNumber || 1)) {
-                continue;
-              }
-              const sMeta = await extractPageMetadata(avSeason.url).catch(
-                () => null
-              );
-              if (sMeta?.episodes?.length) {
-                for (const sEp of sMeta.episodes) {
-                  collectedEpisodes.push({
-                    ...sEp,
-                    seasonNumber: sEp.seasonNumber || avSeason.seasonNumber,
-                  });
-                }
-              }
-            }
-          }
-
-          const detectedSeason = isMovieMode
-            ? null
-            : pageMeta?.seasonNumber ||
-              analysis.detectedSeason ||
-              pattern.seasonNumber ||
-              1;
-          const detectedEpisode = isMovieMode
-            ? null
-            : pageMeta?.episodeNumber ||
-              analysis.detectedEpisode ||
-              pattern.episodeNumber ||
-              null;
-
-          const episodesCount = isMovieMode
-            ? 0
-            : collectedEpisodes.length > 0
-              ? collectedEpisodes.length
-              : 1;
-
-          return {
-            url,
-            isValidUrl: analysis.isValidUrl,
-            format: analysis.format,
-            quality: analysis.detectedQuality || '1080p',
-            language: analysis.detectedLanguage || 'PT-PT',
-            detectedMediaType:
-              pageMeta?.mediaType || analysis.detectedMediaType || 'movie',
-            detectedSeason,
-            detectedEpisode,
-            episodesCount,
-            discoveredEpisodes: collectedEpisodes.map((ep) => ({
-              seasonNumber: ep.seasonNumber || detectedSeason || 1,
-              episodeNumber: ep.episodeNumber,
-              title: ep.title,
-              url: ep.url,
-            })),
-            availableSeasonsCount: pageMeta?.availableSeasons?.length || 0,
-          };
-        };
-
-        const inspected: Array<Awaited<ReturnType<typeof inspectSingleLink>>> = [];
-        for (let i = 0; i < cleanLinks.length; i += 8) {
-          const chunk = cleanLinks.slice(i, i + 8);
-          const results = await Promise.all(chunk.map(inspectSingleLink));
-          inspected.push(...results);
-        }
-
-        const seasonCounts = new Map<number, Set<number>>();
-        for (const item of inspected) {
-          if (preferredType === 'movie') continue;
-          if (item.discoveredEpisodes.length > 0) {
-            for (const ep of item.discoveredEpisodes) {
-              const s = ep.seasonNumber || 1;
-              if (!seasonCounts.has(s)) seasonCounts.set(s, new Set());
-              seasonCounts.get(s)!.add(ep.episodeNumber);
-            }
-          } else {
-            const s = item.detectedSeason || 1;
-            const e = item.detectedEpisode || 1;
-            if (!seasonCounts.has(s)) seasonCounts.set(s, new Set());
-            seasonCounts.get(s)!.add(e);
-          }
-        }
-
-        const seasonsSummary = Array.from(seasonCounts.entries())
-          .sort((a, b) => a[0] - b[0])
-          .map(([seasonNumber, epsSet]) => ({
-            seasonNumber,
-            episodesCount: epsSet.size,
-          }));
-
-        const totalEpisodesDetected =
-          preferredType === 'movie'
-            ? inspected.length
-            : seasonsSummary.reduce((acc, s) => acc + s.episodesCount, 0) ||
-              inspected.reduce((acc, i) => acc + i.episodesCount, 0);
-
-        res.json({
-          items: inspected,
-          totalEpisodesDetected,
-          seasonsSummary,
-        });
-      } catch (error) {
-        console.error('Inspect links error:', error);
-        res.status(500).json({ error: 'Erro ao analisar os links.' });
       }
     }
   );
@@ -3878,57 +3376,26 @@ async function startServer() {
         let skippedCount = 0;
         const touchedMediaIds = new Set<number>();
 
-        const existingGlobalSources = await db
-          .select({ url: videoSources.url, normalizedUrl: videoSources.normalizedUrl })
-          .from(videoSources);
-        const globalSourceKeys = new Set<string>(
-          existingGlobalSources
-            .map((s) => canonicalSourceKey(s.url || s.normalizedUrl))
-            .filter(Boolean)
-        );
-
-        for (const rawUrl of rawLinks.slice(0, 2000)) {
+        for (const rawUrl of rawLinks.slice(0, 500)) {
           try {
             const url = String(rawUrl || '').trim();
             if (!url) continue;
 
             const analysis = analyzeSourceLink(url);
-            const urlKey = canonicalSourceKey(url);
-            if (!analysis.isValidUrl || !urlKey || globalSourceKeys.has(urlKey)) {
-              skippedCount++;
-              continue;
-            }
-
             const pattern = detectSeasonEpisodePattern(url);
             const pageMeta =
               analysis.isValidUrl && !analysis.isLocalUpload
                 ? await extractPageMetadata(url)
                 : null;
 
-            const isExplicitMovieUrl =
-              /\/(?:detail\/)?(?:movie|filme|pelicula)\//i.test(url);
-
-            let mediaType: 'movie' | 'series' | 'anime' =
+            const mediaType =
               pageMeta?.mediaType ||
               analysis.detectedMediaType ||
               (pattern.seasonNumber ? 'series' : 'movie');
-
             const rawTitle =
               pageMeta?.title ||
               analysis.inferredTitle ||
               `Conteúdo ${Date.now().toString().slice(-4)}`;
-
-            // Multi-part movies (Parte 1, Part 1, etc.) or explicit /movie/ URLs without multi-episode lists remain movies
-            const hasMultiEpisodes = Boolean(
-              pageMeta?.episodes && pageMeta.episodes.length > 1
-            );
-            if (
-              !hasMultiEpisodes &&
-              (isExplicitMovieUrl || isMultiPartMovieTitle(rawTitle))
-            ) {
-              mediaType = 'movie';
-            }
-
             const cleanTitle =
               mediaType === 'series' || mediaType === 'anime'
                 ? cleanSeriesTitle(rawTitle)
@@ -3941,6 +3408,13 @@ async function startServer() {
               .from(mediaItems)
               .where(eq(mediaItems.mediaType, mediaType));
 
+            let media = existingMediaList.find(
+              (m) =>
+                m.normalizedTitle === normClean ||
+                (normClean.length > 3 && m.normalizedTitle.includes(normClean)) ||
+                (m.normalizedTitle.length > 3 && normClean.includes(m.normalizedTitle))
+            );
+
             const tmdbMatch = await enrichMediaMetadata({
               title: cleanTitle,
               mediaType,
@@ -3948,28 +3422,8 @@ async function startServer() {
               imdbId: analysis.detectedImdbId,
             });
 
-            // Match existing media item carefully:
-            // For movies (especially Parte 1 vs Parte 2), require exact normalized title or exact TMDB ID!
-            // For series/animes, also merge by TMDB ID so Season 1 / Season 2 share one card!
-            let media = existingMediaList.find((m) => {
-              if (tmdbMatch?.tmdbId && m.tmdbId && m.tmdbId === tmdbMatch.tmdbId) {
-                return true;
-              }
-              if (m.normalizedTitle === normClean) {
-                return true;
-              }
-              if (mediaType !== 'movie' && !isMultiPartMovieTitle(cleanTitle)) {
-                return (
-                  (normClean.length > 3 && m.normalizedTitle.includes(normClean)) ||
-                  (m.normalizedTitle.length > 3 && normClean.includes(m.normalizedTitle))
-                );
-              }
-              return false;
-            });
-
-            let createdMediaNow = false;
             if (!media) {
-              const baseSlug = createSlug(tmdbMatch?.title || cleanTitle);
+              const baseSlug = createSlug(cleanTitle);
               const uniqueSlug = `${baseSlug}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
               const [createdMedia] = await db
                 .insert(mediaItems)
@@ -3996,7 +3450,6 @@ async function startServer() {
                 })
                 .returning();
               media = createdMedia;
-              createdMediaNow = true;
             } else if (
               tmdbMatch &&
               (!media.posterUrl ||
@@ -4020,47 +3473,17 @@ async function startServer() {
                 .where(eq(mediaItems.id, media.id));
             }
 
-            let addedForThisUrl = 0;
+            touchedMediaIds.add(media.id);
 
             if (mediaType === 'series' || mediaType === 'anime') {
               if (media.tmdbId) {
                 await backfillSeriesEpisodesFromTmdb(media);
               }
 
-              // Collect all discovered episodes (including additional seasons if root series URL without explicit season/episode)
-              const collectedEpisodes = [...(pageMeta?.episodes || [])];
-              const urlHasExplicitSeasonOrEp =
-                /(?:season|temporada)[-_ ]?\d+/i.test(url) ||
-                /\/\d{1,4}\/?$/.test(url) ||
-                /[sS]\d{1,2}[._-]?[eE]\d{1,4}/.test(url);
-
-              if (
-                !urlHasExplicitSeasonOrEp &&
-                pageMeta?.availableSeasons &&
-                pageMeta.availableSeasons.length > 1
-              ) {
-                for (const avSeason of pageMeta.availableSeasons.slice(0, 20)) {
-                  if (avSeason.seasonNumber === (pageMeta.seasonNumber || 1)) {
-                    continue;
-                  }
-                  const sMeta = await extractPageMetadata(avSeason.url).catch(
-                    () => null
-                  );
-                  if (sMeta?.episodes?.length) {
-                    for (const sEp of sMeta.episodes) {
-                      collectedEpisodes.push({
-                        ...sEp,
-                        seasonNumber: sEp.seasonNumber || avSeason.seasonNumber,
-                      });
-                    }
-                  }
-                }
-              }
-
-              // Case 1: Page exposes discovered episode links -> add all distinct episode links!
-              if (collectedEpisodes.length >= 1) {
-                for (const discEp of collectedEpisodes) {
-                  const sNum = discEp.seasonNumber || pageMeta?.seasonNumber || 1;
+              // Case 1: Page exposes multiple episode links -> add all of them!
+              if (pageMeta?.episodes && pageMeta.episodes.length > 1) {
+                for (const discEp of pageMeta.episodes) {
+                  const sNum = discEp.seasonNumber || pageMeta.seasonNumber || 1;
                   let [season] = await db
                     .select()
                     .from(seasons)
@@ -4118,8 +3541,18 @@ async function startServer() {
                   }
 
                   const epAnalysis = analyzeSourceLink(discEp.url);
-                  const epKey = canonicalSourceKey(discEp.url);
-                  if (epAnalysis.isValidUrl && epKey && !globalSourceKeys.has(epKey)) {
+                  const existingEpSrc = await db
+                    .select()
+                    .from(videoSources)
+                    .where(
+                      and(
+                        eq(videoSources.mediaItemId, media.id),
+                        eq(videoSources.episodeId, ep.id),
+                        eq(videoSources.normalizedUrl, epAnalysis.normalizedUrl)
+                      )
+                    )
+                    .limit(1);
+                  if (existingEpSrc.length === 0) {
                     await db.insert(videoSources).values({
                       mediaItemId: media.id,
                       seasonId: season.id,
@@ -4137,17 +3570,10 @@ async function startServer() {
                       downloadable: true,
                       downloadUrl: discEp.url,
                     });
-                    globalSourceKeys.add(epKey);
                     addedCount++;
-                    addedForThisUrl++;
                   } else {
                     skippedCount++;
                   }
-                }
-                if (addedForThisUrl > 0) {
-                  touchedMediaIds.add(media.id);
-                } else if (createdMediaNow) {
-                  await db.delete(mediaItems).where(eq(mediaItems.id, media.id));
                 }
                 continue;
               }
@@ -4157,19 +3583,15 @@ async function startServer() {
             let seasonId: number | null = null;
 
             const explicitSeasonNum =
-              mediaType === 'movie'
-                ? null
-                : pattern.seasonNumber ||
-                  analysis.detectedSeason ||
-                  pageMeta?.seasonNumber ||
-                  null;
+              pattern.seasonNumber ||
+              analysis.detectedSeason ||
+              pageMeta?.seasonNumber ||
+              null;
             const explicitEpisodeNum =
-              mediaType === 'movie'
-                ? null
-                : pattern.episodeNumber ||
-                  analysis.detectedEpisode ||
-                  pageMeta?.episodeNumber ||
-                  null;
+              pattern.episodeNumber ||
+              analysis.detectedEpisode ||
+              pageMeta?.episodeNumber ||
+              null;
 
             if (
               mediaType === 'series' ||
@@ -4201,43 +3623,80 @@ async function startServer() {
                   .returning();
                 season = newSeason;
               }
-              seasonId = season.id;
+              if (explicitSeasonNum) {
+                seasonId = season.id;
+              }
 
-              const targetEpNum = explicitEpisodeNum || 1;
-              let [ep] = await db
-                .select()
-                .from(episodes)
-                .where(
-                  and(
-                    eq(episodes.seasonId, season.id),
-                    eq(episodes.episodeNumber, targetEpNum)
+              if (explicitEpisodeNum) {
+                let [ep] = await db
+                  .select()
+                  .from(episodes)
+                  .where(
+                    and(
+                      eq(episodes.seasonId, season.id),
+                      eq(episodes.episodeNumber, explicitEpisodeNum)
+                    )
                   )
-                )
-                .limit(1);
-              if (!ep) {
-                const [newEp] = await db
-                  .insert(episodes)
-                  .values({
+                  .limit(1);
+                if (!ep) {
+                  const [newEp] = await db
+                    .insert(episodes)
+                    .values({
+                      mediaItemId: media.id,
+                      seasonId: season.id,
+                      seasonNumber: seasonNum,
+                      episodeNumber: explicitEpisodeNum,
+                      title: `Episódio ${explicitEpisodeNum}`,
+                      synopsis: '',
+                      thumbnailUrl: media.backdropUrl || media.posterUrl || '',
+                      isActive: true,
+                      downloadEnabled: true,
+                      sortOrder: explicitEpisodeNum,
+                    })
+                    .returning();
+                  ep = newEp;
+                }
+                episodeId = ep.id;
+              } else {
+                // Season/series-level source: ensure at least Ep 1 exists if no episodes exist yet, while keeping episodeId = null so ALL episodes play
+                const anyEp = await db
+                  .select()
+                  .from(episodes)
+                  .where(eq(episodes.mediaItemId, media.id))
+                  .limit(1);
+                if (anyEp.length === 0) {
+                  await db.insert(episodes).values({
                     mediaItemId: media.id,
                     seasonId: season.id,
                     seasonNumber: seasonNum,
-                    episodeNumber: targetEpNum,
-                    title: `Episódio ${targetEpNum}`,
+                    episodeNumber: 1,
+                    title: 'Episódio 1',
                     synopsis: '',
                     thumbnailUrl: media.backdropUrl || media.posterUrl || '',
                     isActive: true,
                     downloadEnabled: true,
-                    sortOrder: targetEpNum,
-                  })
-                  .returning();
-                ep = newEp;
+                    sortOrder: 1,
+                  });
+                }
+                episodeId = null;
               }
-              // Only leave episodeId = null if the URL is a {episode} pattern template
-              episodeId =
-                url.includes('{episode}') || url.includes('{ep}') ? null : ep.id;
             }
 
-            if (!globalSourceKeys.has(urlKey)) {
+            const existingSources = await db
+              .select()
+              .from(videoSources)
+              .where(
+                and(
+                  eq(videoSources.mediaItemId, media.id),
+                  eq(videoSources.normalizedUrl, analysis.normalizedUrl)
+                )
+              );
+
+            const isDuplicateSource = existingSources.some(
+              (s) => (s.episodeId ?? null) === (episodeId ?? null)
+            );
+
+            if (!isDuplicateSource) {
               await db.insert(videoSources).values({
                 mediaItemId: media.id,
                 seasonId,
@@ -4255,15 +3714,9 @@ async function startServer() {
                 downloadable: true,
                 downloadUrl: url,
               });
-              globalSourceKeys.add(urlKey);
               addedCount++;
-              addedForThisUrl++;
-              touchedMediaIds.add(media.id);
             } else {
               skippedCount++;
-              if (createdMediaNow && addedForThisUrl === 0) {
-                await db.delete(mediaItems).where(eq(mediaItems.id, media.id));
-              }
             }
           } catch (itemErr) {
             console.warn('Single batch link error ignored:', itemErr);
@@ -4275,7 +3728,6 @@ async function startServer() {
           await resolvePendingRequestsForMedia(mId);
         }
 
-        invalidateCatalogCache();
         res.json({ ok: true, addedCount, skippedCount });
       } catch (error) {
         console.error('Batch links unexpected error:', error);
@@ -4335,8 +3787,17 @@ async function startServer() {
           (item) => !item.alreadyInLibrary || !item.hasSources
         );
 
+        // Nunca mostrar cartões sem capa: apenas capas reais do TMDB.
+        const withTmdbCovers = missingFromSiteOrSources.filter((item) => {
+          const url = String(item.posterUrl || '').trim();
+          return (
+            url.startsWith('https://image.tmdb.org/') ||
+            url.startsWith('https://media.themoviedb.org/')
+          );
+        });
+
         res.json({
-          updates: missingFromSiteOrSources,
+          updates: withTmdbCovers,
           year,
           mediaType,
           q,
@@ -4355,32 +3816,10 @@ async function startServer() {
     async (_req: AuthRequest, res: Response) => {
       try {
         await db.delete(videoSources);
-        invalidateCatalogCache();
         res.json({ ok: true, message: 'Todas as fontes foram removidas com sucesso.' });
       } catch (error) {
         console.error('Delete all sources error:', error);
         res.status(500).json({ error: 'Erro ao remover todas as fontes.' });
-      }
-    }
-  );
-
-  app.post(
-    '/api/admin/sources/deduplicate',
-    requireAdmin,
-    async (_req: AuthRequest, res: Response) => {
-      try {
-        const result = await deduplicateGlobalVideoSources();
-        res.json({
-          ok: true,
-          ...result,
-          message:
-            result.removedSourcesCount > 0
-              ? `Limpeza concluída: ${result.removedSourcesCount} link(s) repetido(s) eliminado(s) em ${result.totalGroupsCleaned} grupo(s).`
-              : 'Nenhum link repetido encontrado na base de dados.',
-        });
-      } catch (error) {
-        console.error('Deduplicate sources error:', error);
-        res.status(500).json({ error: 'Erro ao eliminar links repetidos.' });
       }
     }
   );
@@ -4443,15 +3882,6 @@ async function startServer() {
 
         const overwriteExisting = Boolean(req.body?.overwriteExisting);
 
-        const existingGlobalSources = await db
-          .select({ id: videoSources.id, url: videoSources.url, normalizedUrl: videoSources.normalizedUrl })
-          .from(videoSources);
-        const globalUrlOwnerMap = new Map<string, number>();
-        for (const s of existingGlobalSources) {
-          const k = canonicalSourceKey(s.url || s.normalizedUrl);
-          if (k) globalUrlOwnerMap.set(k, s.id);
-        }
-
         for (const entry of entries) {
           const epNum = Number(entry.episodeNumber);
           const url = String(entry.url || '').trim();
@@ -4459,7 +3889,6 @@ async function startServer() {
 
           const analysis = analyzeSourceLink(url);
           if (!analysis.isValidUrl) continue;
-          const urlKey = canonicalSourceKey(url);
 
           const epTitle = String(entry.title || `Episódio ${epNum}`).trim();
           const epSynopsis = String(entry.synopsis || '').trim();
@@ -4528,16 +3957,6 @@ async function startServer() {
               )
               .limit(1);
             if (existingEpSources.length > 0) {
-              const targetSource = existingEpSources[0];
-              const existingOwnerId = globalUrlOwnerMap.get(urlKey);
-              if (existingOwnerId !== undefined && existingOwnerId !== targetSource.id) {
-                skippedDuplicates++;
-                continue;
-              }
-              const oldKey = canonicalSourceKey(targetSource.url || targetSource.normalizedUrl);
-              if (oldKey && oldKey !== urlKey) {
-                globalUrlOwnerMap.delete(oldKey);
-              }
               const [replaced] = await db
                 .update(videoSources)
                 .set({
@@ -4557,16 +3976,30 @@ async function startServer() {
                   downloadUrl: downloadable ? url : null,
                   updatedAt: new Date(),
                 })
-                .where(eq(videoSources.id, targetSource.id))
+                .where(eq(videoSources.id, existingEpSources[0].id))
                 .returning();
-              globalUrlOwnerMap.set(urlKey, targetSource.id);
               if (!firstSource) firstSource = replaced;
               addedCount++;
               continue;
             }
           }
 
-          if (globalUrlOwnerMap.has(urlKey)) {
+          const existingSrc = await db
+            .select()
+            .from(videoSources)
+            .where(
+              and(
+                eq(videoSources.mediaItemId, mediaItemId),
+                eq(videoSources.episodeId, ep.id),
+                eq(videoSources.normalizedUrl, analysis.normalizedUrl)
+              )
+            )
+            .limit(1);
+
+          if (existingSrc.length > 0) {
+            if (!firstSource) {
+              firstSource = existingSrc[0];
+            }
             skippedDuplicates++;
             continue;
           }
@@ -4594,9 +4027,6 @@ async function startServer() {
               priority: 10,
             })
             .returning();
-          if (createdSrc) {
-            globalUrlOwnerMap.set(urlKey, createdSrc.id);
-          }
           if (!firstSource) {
             firstSource = createdSrc;
           }
@@ -4624,7 +4054,6 @@ async function startServer() {
           },
         });
 
-        invalidateCatalogCache();
         res.json({
           addedCount,
           skippedDuplicates,
@@ -4657,16 +4086,8 @@ async function startServer() {
         const nextUrl =
           req.body?.url !== undefined ? String(req.body.url).trim() : existing.url;
         const analysis = analyzeSourceLink(nextUrl);
-        if (req.body?.url !== undefined) {
-          if (!analysis.isValidUrl) {
-            return res.status(400).json({ error: 'URL da fonte inválido.' });
-          }
-          const globalDup = await findGlobalDuplicateSource(nextUrl, existing.id);
-          if (globalDup) {
-            return res.status(409).json({
-              error: `Este link já existe no site (em "${globalDup.mediaTitle}"). Não é permitido guardar links repetidos.`,
-            });
-          }
+        if (req.body?.url !== undefined && !analysis.isValidUrl) {
+          return res.status(400).json({ error: 'URL da fonte inválido.' });
         }
 
         let probeResult = null;
@@ -4841,7 +4262,6 @@ async function startServer() {
           },
         });
 
-        invalidateCatalogCache();
         res.json({ source: updated, probeResult });
       } catch (error) {
         console.error('Update source error:', error);
@@ -4874,7 +4294,6 @@ async function startServer() {
           });
         }
 
-        invalidateCatalogCache();
         res.json({ deleted: true });
       } catch (error) {
         console.error('Delete source error:', error);
@@ -4995,33 +4414,28 @@ async function startServer() {
               .where(eq(episodes.id, episodeId));
           } else if (assetType === 'video') {
             const analysis = analyzeSourceLink(publicUrl);
-            const globalDup = await findGlobalDuplicateSource(publicUrl);
-            let createdSrc: typeof videoSources.$inferSelect | undefined;
-            if (!globalDup) {
-              const [insertedSrc] = await db
-                .insert(videoSources)
-                .values({
-                  mediaItemId,
-                  seasonId,
-                  episodeId,
-                  url: publicUrl,
-                  normalizedUrl: analysis.normalizedUrl,
-                  sourceNature: 'hosted_file',
-                  format: analysis.format === 'other' ? 'mp4' : analysis.format,
-                  quality: String(req.body?.quality || '1080p'),
-                  language: String(req.body?.language || 'PT-PT'),
-                  audioType: 'original',
-                  validationStatus: analysis.validationStatus,
-                  validationDetails: analysis.validationDetails,
-                  compatibilityScore: analysis.compatibilityScore,
-                  isActive: true,
-                  downloadable: req.body?.downloadable === 'true',
-                  downloadUrl: publicUrl,
-                  priority: 5,
-                })
-                .returning();
-              createdSrc = insertedSrc;
-            }
+            const [createdSrc] = await db
+              .insert(videoSources)
+              .values({
+                mediaItemId,
+                seasonId,
+                episodeId,
+                url: publicUrl,
+                normalizedUrl: publicUrl,
+                sourceNature: 'hosted_file',
+                format: analysis.format === 'other' ? 'mp4' : analysis.format,
+                quality: String(req.body?.quality || '1080p'),
+                language: String(req.body?.language || 'PT-PT'),
+                audioType: 'original',
+                validationStatus: analysis.validationStatus,
+                validationDetails: analysis.validationDetails,
+                compatibilityScore: analysis.compatibilityScore,
+                isActive: true,
+                downloadable: req.body?.downloadable === 'true',
+                downloadUrl: publicUrl,
+                priority: 5,
+              })
+              .returning();
 
             await db
               .update(mediaItems)
@@ -5417,7 +4831,7 @@ async function startServer() {
           return res.status(404).json({ error: 'Anúncio não encontrado.' });
         }
 
-        let targetUrl =
+        const targetUrl =
           req.body?.targetUrl !== undefined
             ? String(req.body.targetUrl).trim()
             : existing.targetUrl || '';
@@ -5425,29 +4839,6 @@ async function startServer() {
           req.body?.imageUrl !== undefined
             ? String(req.body.imageUrl).trim()
             : existing.imageUrl || '';
-        let htmlCode =
-          req.body?.htmlCode !== undefined
-            ? String(req.body.htmlCode)
-            : existing.htmlCode || '';
-
-        if (req.body?.codeOrUrl !== undefined) {
-          const codeOrUrl = String(req.body.codeOrUrl || '').trim();
-          if (!codeOrUrl) {
-            return res.status(400).json({
-              error: 'Insira o código do anúncio ou o URL de destino.',
-            });
-          }
-          const isPlainUrl =
-            /^https?:\/\/[^\s<>"']+$/i.test(codeOrUrl) &&
-            !codeOrUrl.includes('<');
-          if (isPlainUrl) {
-            targetUrl = codeOrUrl;
-            htmlCode = '';
-          } else {
-            htmlCode = codeOrUrl;
-            targetUrl = '';
-          }
-        }
 
         if (targetUrl && !isSafeHttpUrl(targetUrl)) {
           return res.status(400).json({ error: 'URL de destino inválido.' });
@@ -5461,7 +4852,7 @@ async function startServer() {
           .set({
             internalName:
               req.body?.internalName !== undefined
-                ? String(req.body.internalName).trim() || existing.internalName
+                ? String(req.body.internalName)
                 : existing.internalName,
             adType:
               req.body?.adType !== undefined
@@ -5470,7 +4861,10 @@ async function startServer() {
                   : 'pop_under'
                 : existing.adType,
             placement: 'watch_only',
-            htmlCode,
+            htmlCode:
+              req.body?.htmlCode !== undefined
+                ? String(req.body.htmlCode)
+                : existing.htmlCode,
             imageUrl,
             targetUrl,
             dimensions:
@@ -5544,33 +4938,12 @@ async function startServer() {
       const requests = await getSetting('requests', {
         enabled: true,
       });
-      const rawPlayer = await getSetting('player', {
-        activeSkin: 'vagaplay',
-      });
-      const player = {
-        activeSkin:
-          rawPlayer.activeSkin === 'cinema-hybrid'
-            ? 'cinema-hybrid'
-            : 'vagaplay',
-      };
-      const rawAds = await getSetting('ads', {
-        playerAdCooldownSeconds: 30,
-      });
-      const rawCooldown = Number(rawAds.playerAdCooldownSeconds);
-      const ads = {
-        playerAdCooldownSeconds:
-          Number.isFinite(rawCooldown) && rawCooldown >= 1
-            ? Math.min(3600, Math.round(rawCooldown))
-            : 30,
-      };
 
       res.json({
         downloads,
         embed,
         uploads,
         requests,
-        player,
-        ads,
         tmdbConfigured: isTmdbConfigured(),
       });
     }
@@ -5582,36 +4955,12 @@ async function startServer() {
     async (req: AuthRequest, res: Response) => {
       try {
         const key = String(req.params.key);
-        if (
-          !['downloads', 'embed', 'uploads', 'requests', 'player', 'ads'].includes(
-            key
-          )
-        ) {
+        if (!['downloads', 'embed', 'uploads', 'requests'].includes(key)) {
           return res.status(400).json({ error: 'Chave de configuração inválida.' });
         }
 
-        let valueJson =
+        const valueJson =
           req.body && typeof req.body === 'object' ? req.body : {};
-
-        if (key === 'player') {
-          const requestedSkin = String((valueJson as Record<string, unknown>).activeSkin || 'vagaplay');
-          valueJson = {
-            activeSkin:
-              requestedSkin === 'cinema-hybrid'
-                ? 'cinema-hybrid'
-                : 'vagaplay',
-          };
-        } else if (key === 'ads') {
-          const requestedCooldown = Number(
-            (valueJson as Record<string, unknown>).playerAdCooldownSeconds
-          );
-          valueJson = {
-            playerAdCooldownSeconds:
-              Number.isFinite(requestedCooldown) && requestedCooldown >= 1
-                ? Math.min(3600, Math.round(requestedCooldown))
-                : 30,
-          };
-        }
 
         await db
           .insert(systemSettings)
@@ -5637,585 +4986,70 @@ async function startServer() {
   );
 
   // ---------------------------------------------------------------------------
-  // ADMIN BACKUP (.ZIP) OF ADDED LINKS (EXPORT SELECTED & INTELLIGENT IMPORT)
+  // MARCA: FAVICON E LOGOTIPO (máx. 5 MP / 5 MB por ficheiro)
   // ---------------------------------------------------------------------------
-  app.get(
-    '/api/admin/backup/summary',
-    requireAdmin,
-    async (_req: AuthRequest, res: Response) => {
-      try {
-        const allMedia = await db
-          .select()
-          .from(mediaItems)
-          .orderBy(asc(mediaItems.title));
-        const allSources = await db.select().from(videoSources);
-        const allSeasons = await db.select().from(seasons);
-        const allEpisodes = await db.select().from(episodes);
+  const BRANDING_DIR = path.resolve(process.cwd(), 'public', 'branding');
+  fs.mkdirSync(BRANDING_DIR, { recursive: true });
 
-        const sourcesByMedia = new Map<number, number>();
-        for (const src of allSources) {
-          sourcesByMedia.set(
-            src.mediaItemId,
-            (sourcesByMedia.get(src.mediaItemId) || 0) + 1
-          );
-        }
-        const seasonsByMedia = new Map<number, number>();
-        for (const sn of allSeasons) {
-          seasonsByMedia.set(
-            sn.mediaItemId,
-            (seasonsByMedia.get(sn.mediaItemId) || 0) + 1
-          );
-        }
-        const episodesByMedia = new Map<number, number>();
-        for (const ep of allEpisodes) {
-          episodesByMedia.set(
-            ep.mediaItemId,
-            (episodesByMedia.get(ep.mediaItemId) || 0) + 1
-          );
-        }
+  const saveBrandImage = (dataUrl: unknown, name: string): string | null => {
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return null;
+    const match = dataUrl.match(/^data:image\/([a-z0-9+.-]+);base64,(.+)$/i);
+    if (!match) return null;
+    const ext = match[1].toLowerCase() === 'svg+xml' ? 'svg' : match[1].toLowerCase();
+    const allowed = ['png', 'jpg', 'jpeg', 'webp', 'svg'];
+    if (!allowed.includes(ext)) return null;
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length > 5 * 1024 * 1024) return null;
+    const file = path.join(BRANDING_DIR, `${name}.${ext}`);
+    fs.writeFileSync(file, buffer);
+    return `/branding/${name}.${ext}`;
+  };
 
-        // Only include titles that actually have added links/sources
-        const itemsWithLinks = allMedia
-          .filter((m) => (sourcesByMedia.get(m.id) || 0) > 0)
-          .map((m) => ({
-            id: m.id,
-            title: m.title,
-            mediaType: m.mediaType as 'movie' | 'series' | 'anime',
-            releaseYear: m.releaseYear,
-            posterUrl: m.posterUrl || '',
-            tmdbId: m.tmdbId,
-            linksCount: sourcesByMedia.get(m.id) || 0,
-            seasonsCount: seasonsByMedia.get(m.id) || 0,
-            episodesCount: episodesByMedia.get(m.id) || 0,
-          }));
+  app.get('/api/branding', (_req: Request, res: Response) => {
+    const files = fs.readdirSync(BRANDING_DIR);
+    const find = (name: string) => files.find((f) => f.startsWith(`${name}.`));
+    res.json({
+      faviconUrl: find('favicon') ? `/branding/${find('favicon')}` : null,
+      logoUrl: find('logo') ? `/branding/${find('logo')}` : null,
+    });
+  });
 
-        const totalLinks = itemsWithLinks.reduce(
-          (sum, item) => sum + item.linksCount,
-          0
-        );
-
-        res.json({
-          items: itemsWithLinks,
-          totalTitles: itemsWithLinks.length,
-          totalLinks,
-        });
-      } catch (error) {
-        console.error('Backup summary error:', error);
-        res.status(500).json({ error: 'Erro ao carregar links disponíveis para backup.' });
+  app.post('/api/admin/branding', requireAdmin, async (req: AuthRequest, res: Response) => {
+    try {
+      const faviconUrl = saveBrandImage(req.body?.favicon, 'favicon');
+      const logoUrl = saveBrandImage(req.body?.logo, 'logo');
+      if (!faviconUrl && !logoUrl) {
+        return res.status(400).json({ error: 'Nenhuma imagem válida (máx. 5 MB, PNG/JPG/WEBP/SVG).' });
       }
+      res.json({ ok: true, faviconUrl, logoUrl });
+    } catch (error) {
+      console.error('Branding save error:', error);
+      res.status(500).json({ error: 'Erro ao guardar imagem de marca.' });
     }
-  );
+  });
 
-  app.post(
-    '/api/admin/backup/export',
-    requireAdmin,
-    async (req: AuthRequest, res: Response) => {
-      try {
-        const rawIds: unknown[] = Array.isArray(req.body?.mediaIds) ? req.body.mediaIds : [];
-        const selectedIds: number[] = Array.from(
-          new Set<number>(
-            rawIds
-              .map((id) => Number(id))
-              .filter((id): id is number => Number.isFinite(id) && id > 0)
-          )
-        );
-
-        if (selectedIds.length === 0) {
-          return res.status(400).json({
-            error: 'Selecione pelo menos um filme, série ou anime com links para gerar o backup ZIP.',
-          });
-        }
-
-        const selectedMedia = await db
-          .select()
-          .from(mediaItems)
-          .where(inArray(mediaItems.id, selectedIds))
-          .orderBy(asc(mediaItems.title));
-
-        if (selectedMedia.length === 0) {
-          return res.status(404).json({
-            error: 'Nenhum conteúdo selecionado foi encontrado.',
-          });
-        }
-
-        const selectedSeasons = await db
-          .select()
-          .from(seasons)
-          .where(inArray(seasons.mediaItemId, selectedIds))
-          .orderBy(asc(seasons.seasonNumber));
-
-        const selectedEpisodes = await db
-          .select()
-          .from(episodes)
-          .where(inArray(episodes.mediaItemId, selectedIds))
-          .orderBy(asc(episodes.seasonNumber), asc(episodes.episodeNumber));
-
-        const selectedSources = await db
-          .select()
-          .from(videoSources)
-          .where(inArray(videoSources.mediaItemId, selectedIds))
-          .orderBy(asc(videoSources.priority), asc(videoSources.id));
-
-        const seasonsByMedia = new Map<number, typeof selectedSeasons>();
-        const seasonById = new Map<number, (typeof selectedSeasons)[number]>();
-        for (const sn of selectedSeasons) {
-          seasonById.set(sn.id, sn);
-          const arr = seasonsByMedia.get(sn.mediaItemId) || [];
-          arr.push(sn);
-          seasonsByMedia.set(sn.mediaItemId, arr);
-        }
-
-        const episodesByMedia = new Map<number, typeof selectedEpisodes>();
-        const episodeById = new Map<number, (typeof selectedEpisodes)[number]>();
-        for (const ep of selectedEpisodes) {
-          episodeById.set(ep.id, ep);
-          const arr = episodesByMedia.get(ep.mediaItemId) || [];
-          arr.push(ep);
-          episodesByMedia.set(ep.mediaItemId, arr);
-        }
-
-        const sourcesByMedia = new Map<number, typeof selectedSources>();
-        for (const src of selectedSources) {
-          const arr = sourcesByMedia.get(src.mediaItemId) || [];
-          arr.push(src);
-          sourcesByMedia.set(src.mediaItemId, arr);
-        }
-
-        const entries: BackupMediaEntry[] = [];
-        for (const m of selectedMedia) {
-          const mSources = sourcesByMedia.get(m.id) || [];
-          if (mSources.length === 0) continue;
-
-          const mSeasons = seasonsByMedia.get(m.id) || [];
-          const mEpisodes = episodesByMedia.get(m.id) || [];
-
-          entries.push({
-            key: `${m.mediaType}:${m.id}`,
-            title: m.title,
-            originalTitle: m.originalTitle || '',
-            altTitles: Array.isArray(m.altTitles) ? m.altTitles : [],
-            mediaType: (m.mediaType as 'movie' | 'series' | 'anime') || 'movie',
-            releaseYear: m.releaseYear,
-            synopsis: m.synopsis || '',
-            genres: Array.isArray(m.genres) ? m.genres : [],
-            language: m.language || 'PT',
-            country: m.country || '',
-            posterUrl: m.posterUrl || '',
-            backdropUrl: m.backdropUrl || '',
-            tmdbId: m.tmdbId,
-            imdbId: m.imdbId,
-            status: m.status,
-            visibility: m.visibility,
-            downloadEnabled: m.downloadEnabled,
-            seasons: mSeasons.map((sn) => ({
-              seasonNumber: sn.seasonNumber,
-              title: sn.title,
-              synopsis: sn.synopsis || '',
-              posterUrl: sn.posterUrl || '',
-              downloadEnabled: sn.downloadEnabled,
-            })),
-            episodes: mEpisodes.map((ep) => ({
-              seasonNumber: ep.seasonNumber,
-              episodeNumber: ep.episodeNumber,
-              title: ep.title,
-              synopsis: ep.synopsis || '',
-              durationSeconds: ep.durationSeconds || 0,
-              thumbnailUrl: ep.thumbnailUrl || '',
-              isActive: ep.isActive,
-              downloadEnabled: ep.downloadEnabled,
-              sortOrder: ep.sortOrder,
-            })),
-            sources: mSources.map((src) => {
-              const ep = src.episodeId ? episodeById.get(src.episodeId) : null;
-              const sn = src.seasonId
-                ? seasonById.get(src.seasonId)
-                : ep
-                  ? seasonById.get(ep.seasonId)
-                  : null;
-              return {
-                url: src.url,
-                seasonNumber: ep ? ep.seasonNumber : sn ? sn.seasonNumber : null,
-                episodeNumber: ep ? ep.episodeNumber : null,
-                sourceNature: src.sourceNature,
-                format: src.format,
-                quality: src.quality,
-                language: src.language,
-                audioType: src.audioType,
-                externalSourceId: src.externalSourceId || null,
-                adapterName: src.adapterName || null,
-                subtitlesJson: Array.isArray(src.subtitlesJson)
-                  ? src.subtitlesJson
-                  : [],
-                compatibilityScore: src.compatibilityScore,
-                isActive: src.isActive,
-                downloadable: src.downloadable,
-                downloadUrl: src.downloadUrl || null,
-                priority: src.priority,
-              };
-            }),
-          });
-        }
-
-        if (entries.length === 0) {
-          return res.status(400).json({
-            error: 'Os títulos selecionados não possuem links adicionados.',
-          });
-        }
-
-        const zipBuffer = await buildBackupZipBuffer(entries);
-        const dateTag = new Date().toISOString().slice(0, 10);
-        const filename = `vagafilme-backup-links-${dateTag}.zip`;
-
-        res.setHeader('Content-Type', 'application/zip');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${filename}"`
-        );
-        res.setHeader('Content-Length', String(zipBuffer.length));
-        res.setHeader('Cache-Control', 'no-store');
-        res.send(zipBuffer);
-      } catch (error) {
-        console.error('Backup export error:', error);
-        res.status(500).json({ error: 'Erro ao gerar arquivo ZIP de backup.' });
-      }
+  // ---------------------------------------------------------------------------
+  // ANALYTICS REAIS (ANÓNIMOS)
+  // ---------------------------------------------------------------------------
+  app.post('/api/analytics/view', async (req: Request, res: Response) => {
+    try {
+      const visitorId = String(req.body?.visitorId || '').slice(0, 64);
+      await registerView(visitorId);
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('Analytics view error:', error);
+      res.status(500).json({ error: 'Erro ao registar visita.' });
     }
-  );
+  });
 
-  app.post(
-    '/api/admin/backup/inspect',
-    requireAdmin,
-    zipUploadMiddleware.single('file'),
-    async (req: AuthRequest, res: Response) => {
-      try {
-        if (!req.file?.buffer) {
-          return res.status(400).json({ error: 'Selecione um arquivo .zip para analisar.' });
-        }
-        const parsed = await parseBackupZipBuffer(req.file.buffer);
-        res.json({
-          format: parsed.format,
-          totalTitles: parsed.totalTitles,
-          totalLinks: parsed.totalLinks,
-          counts: parsed.counts,
-          items: parsed.items.map((item) => ({
-            key: item.key,
-            title: item.title,
-            mediaType: item.mediaType,
-            releaseYear: item.releaseYear,
-            tmdbId: item.tmdbId,
-            seasonsCount: item.seasons.length,
-            episodesCount: item.episodes.length,
-            linksCount: item.sources.length,
-            sampleUrl: item.sources[0]?.url || '',
-          })),
-        });
-      } catch (error) {
-        res.status(400).json({
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Não foi possível ler o arquivo ZIP.',
-        });
-      }
+  app.get('/api/admin/analytics', requireAdmin, async (_req: AuthRequest, res: Response) => {
+    try {
+      res.json(await getAnalytics(30));
+    } catch (error) {
+      console.error('Analytics stats error:', error);
+      res.status(500).json({ error: 'Erro ao carregar estatísticas.' });
     }
-  );
-
-  app.post(
-    '/api/admin/backup/import',
-    requireAdmin,
-    zipUploadMiddleware.single('file'),
-    async (req: AuthRequest, res: Response) => {
-      try {
-        if (!req.file?.buffer) {
-          return res.status(400).json({ error: 'Selecione um arquivo .zip para importar.' });
-        }
-
-        const parsed = await parseBackupZipBuffer(req.file.buffer);
-
-        let selectedKeysSet: Set<string> | null = null;
-        if (req.body?.selectedKeys) {
-          try {
-            const arr = JSON.parse(String(req.body.selectedKeys));
-            if (Array.isArray(arr) && arr.length > 0) {
-              selectedKeysSet = new Set(arr.map((k) => String(k)));
-            }
-          } catch {
-            // Import all if selectedKeys malformed
-          }
-        }
-
-        const itemsToImport = selectedKeysSet
-          ? parsed.items.filter((it) => selectedKeysSet!.has(it.key))
-          : parsed.items;
-
-        if (itemsToImport.length === 0) {
-          return res.status(400).json({
-            error: 'Nenhum item selecionado para importar.',
-          });
-        }
-
-        const existingMedia = await db.select().from(mediaItems);
-        const existingGlobalSources = await db
-          .select({ url: videoSources.url, normalizedUrl: videoSources.normalizedUrl })
-          .from(videoSources);
-        const globalSourceKeys = new Set<string>(
-          existingGlobalSources
-            .map((s) => canonicalSourceKey(s.url || s.normalizedUrl))
-            .filter(Boolean)
-        );
-
-        let createdMediaCount = 0;
-        let matchedMediaCount = 0;
-        let createdSeasonsCount = 0;
-        let createdEpisodesCount = 0;
-        let addedLinksCount = 0;
-        let skippedDuplicatesCount = 0;
-
-        for (const entry of itemsToImport) {
-          const normTitle = normalizeTitle(entry.title);
-
-          // Find matching media item preserving exact category (movie vs series vs anime)
-          let media = existingMedia.find((m) => {
-            if (m.mediaType !== entry.mediaType) return false;
-            if (entry.tmdbId && m.tmdbId && m.tmdbId === entry.tmdbId) return true;
-            if (entry.imdbId && m.imdbId && m.imdbId === entry.imdbId) return true;
-            return m.normalizedTitle === normTitle;
-          });
-
-          const hasAnyNonDuplicateSource = entry.sources.some((s) => {
-            const k = canonicalSourceKey(s.url);
-            return k && !globalSourceKeys.has(k);
-          });
-          if (!media && entry.sources.length > 0 && !hasAnyNonDuplicateSource) {
-            skippedDuplicatesCount += entry.sources.length;
-            continue;
-          }
-
-          if (!media) {
-            const tmdbMatch =
-              !entry.posterUrl || !entry.synopsis || !entry.tmdbId
-                ? await enrichMediaMetadata({
-                    title: entry.title,
-                    mediaType: entry.mediaType,
-                    tmdbId: entry.tmdbId,
-                    imdbId: entry.imdbId,
-                  }).catch(() => null)
-                : null;
-
-            const baseSlug = createSlug(tmdbMatch?.title || entry.title);
-            const uniqueSlug = `${baseSlug}-${Date.now().toString(36)}-${Math.random()
-              .toString(36)
-              .slice(2, 6)}`;
-
-            const [inserted] = await db
-              .insert(mediaItems)
-              .values({
-                slug: uniqueSlug,
-                title: entry.title || tmdbMatch?.title || 'Título Importado',
-                originalTitle:
-                  entry.originalTitle || tmdbMatch?.originalTitle || entry.title,
-                altTitles: entry.altTitles,
-                mediaType: entry.mediaType,
-                releaseYear:
-                  entry.releaseYear || tmdbMatch?.releaseYear || null,
-                synopsis:
-                  entry.synopsis ||
-                  tmdbMatch?.synopsis ||
-                  'Sinopse temporariamente indisponível na biblioteca.',
-                genres:
-                  entry.genres.length > 0
-                    ? entry.genres
-                    : tmdbMatch?.genres || [],
-                language: entry.language || 'PT',
-                country: entry.country || '',
-                posterUrl: entry.posterUrl || tmdbMatch?.posterUrl || '',
-                backdropUrl: entry.backdropUrl || tmdbMatch?.backdropUrl || '',
-                tmdbId: entry.tmdbId || tmdbMatch?.tmdbId || null,
-                imdbId: entry.imdbId || tmdbMatch?.imdbId || null,
-                status: entry.status || 'active',
-                visibility: entry.visibility || 'public',
-                downloadEnabled: entry.downloadEnabled,
-                normalizedTitle: normTitle || normalizeTitle(tmdbMatch?.title || entry.title),
-              })
-              .returning();
-            media = inserted;
-            existingMedia.push(inserted);
-            createdMediaCount += 1;
-          } else {
-            matchedMediaCount += 1;
-          }
-
-          // Load existing seasons, episodes, and sources for this media item
-          const currentSeasons = await db
-            .select()
-            .from(seasons)
-            .where(eq(seasons.mediaItemId, media.id));
-          const seasonMap = new Map<number, (typeof currentSeasons)[number]>(
-            currentSeasons.map((s) => [s.seasonNumber, s])
-          );
-
-          const ensureSeason = async (
-            seasonNum: number,
-            meta?: BackupMediaEntry['seasons'][number]
-          ) => {
-            const existing = seasonMap.get(seasonNum);
-            if (existing) return existing;
-            const [createdSeason] = await db
-              .insert(seasons)
-              .values({
-                mediaItemId: media!.id,
-                seasonNumber: seasonNum,
-                title: meta?.title || `Temporada ${seasonNum}`,
-                synopsis: meta?.synopsis || '',
-                posterUrl: meta?.posterUrl || media!.posterUrl || '',
-                downloadEnabled: meta ? meta.downloadEnabled : true,
-              })
-              .returning();
-            seasonMap.set(seasonNum, createdSeason);
-            createdSeasonsCount += 1;
-            return createdSeason;
-          };
-
-          if (entry.mediaType !== 'movie') {
-            for (const snMeta of entry.seasons) {
-              await ensureSeason(snMeta.seasonNumber, snMeta);
-            }
-          }
-
-          const currentEpisodes = await db
-            .select()
-            .from(episodes)
-            .where(eq(episodes.mediaItemId, media.id));
-          const episodeMap = new Map<string, (typeof currentEpisodes)[number]>(
-            currentEpisodes.map((ep) => [
-              `${ep.seasonNumber}:${ep.episodeNumber}`,
-              ep,
-            ])
-          );
-
-          const ensureEpisode = async (
-            seasonNum: number,
-            epNum: number,
-            meta?: BackupMediaEntry['episodes'][number]
-          ) => {
-            const key = `${seasonNum}:${epNum}`;
-            const existing = episodeMap.get(key);
-            if (existing) return existing;
-
-            const snMeta = entry.seasons.find(
-              (s) => s.seasonNumber === seasonNum
-            );
-            const seasonRow = await ensureSeason(seasonNum, snMeta);
-            const [createdEp] = await db
-              .insert(episodes)
-              .values({
-                mediaItemId: media!.id,
-                seasonId: seasonRow.id,
-                seasonNumber: seasonNum,
-                episodeNumber: epNum,
-                title: meta?.title || `Episódio ${epNum}`,
-                synopsis: meta?.synopsis || '',
-                durationSeconds: meta?.durationSeconds || 0,
-                thumbnailUrl: meta?.thumbnailUrl || media!.backdropUrl || '',
-                isActive: meta ? meta.isActive : true,
-                downloadEnabled: meta ? meta.downloadEnabled : true,
-                sortOrder: meta?.sortOrder ?? epNum,
-              })
-              .returning();
-            episodeMap.set(key, createdEp);
-            createdEpisodesCount += 1;
-            return createdEp;
-          };
-
-          if (entry.mediaType !== 'movie') {
-            for (const epMeta of entry.episodes) {
-              await ensureEpisode(epMeta.seasonNumber, epMeta.episodeNumber, epMeta);
-            }
-          }
-
-          for (const src of entry.sources) {
-            const normUrl = normalizeSourceUrl(src.url);
-            const urlKey = canonicalSourceKey(src.url);
-            if (!urlKey || globalSourceKeys.has(urlKey)) {
-              skippedDuplicatesCount += 1;
-              continue;
-            }
-
-            let targetSeasonId: number | null = null;
-            let targetEpisodeId: number | null = null;
-
-            if (entry.mediaType !== 'movie') {
-              if (src.seasonNumber && src.episodeNumber) {
-                const epMeta = entry.episodes.find(
-                  (e) =>
-                    e.seasonNumber === src.seasonNumber &&
-                    e.episodeNumber === src.episodeNumber
-                );
-                const epRow = await ensureEpisode(
-                  src.seasonNumber,
-                  src.episodeNumber,
-                  epMeta
-                );
-                targetSeasonId = epRow.seasonId;
-                targetEpisodeId = epRow.id;
-              } else if (src.seasonNumber) {
-                const snMeta = entry.seasons.find(
-                  (s) => s.seasonNumber === src.seasonNumber
-                );
-                const snRow = await ensureSeason(src.seasonNumber, snMeta);
-                targetSeasonId = snRow.id;
-              }
-            }
-
-            await db.insert(videoSources).values({
-              mediaItemId: media.id,
-              seasonId: targetSeasonId,
-              episodeId: targetEpisodeId,
-              url: src.url,
-              normalizedUrl: normUrl,
-              sourceNature: src.sourceNature,
-              format: src.format,
-              quality: src.quality,
-              language: src.language,
-              audioType: src.audioType,
-              externalSourceId: src.externalSourceId,
-              adapterName: src.adapterName,
-              subtitlesJson: src.subtitlesJson,
-              validationStatus: 'valid',
-              compatibilityScore: src.compatibilityScore,
-              isActive: src.isActive,
-              downloadable: src.downloadable,
-              downloadUrl: src.downloadUrl,
-              priority: src.priority,
-            });
-
-            globalSourceKeys.add(urlKey);
-            addedLinksCount += 1;
-          }
-        }
-
-        CATALOG_CACHE.clear();
-
-        res.json({
-          success: true,
-          format: parsed.format,
-          createdMedia: createdMediaCount,
-          matchedMedia: matchedMediaCount,
-          createdSeasons: createdSeasonsCount,
-          createdEpisodes: createdEpisodesCount,
-          addedLinks: addedLinksCount,
-          skippedDuplicates: skippedDuplicatesCount,
-        });
-      } catch (error) {
-        console.error('Backup import error:', error);
-        res.status(400).json({
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Erro ao importar backup ZIP.',
-        });
-      }
-    }
-  );
+  });
 
   // ---------------------------------------------------------------------------
   // VITE / STATIC PRODUCTION SERVING
